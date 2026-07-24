@@ -790,9 +790,16 @@ def score_dimensions(state: LeadState) -> LeadState:
     notice: Optional[str] = None
     if rubric_available():
         prompt = _build_holistic_prompt(load_rubric(), state, interaction_text)
-        # max_tokens kept at 1000 so prompt(~3.6k) + completion stays under Groq's
-        # free-tier 6000 TPM cap; NVIDIA (no such cap) gets the same budget.
-        text = _llm(prompt, max_tokens=600)
+        # The compact rubric alone is ~13.8k chars (~3.5k tokens); + template +
+        # interaction log the prompt is closer to ~4-4.5k tokens, not the "~3.6k"
+        # this comment used to claim. max_tokens was found silently set to 600
+        # (comment said 1000) — on llama-3.1-8b-instant, the 8-field breakdown +
+        # strengths/risks arrays + free-text reasoning routinely needs more than
+        # that and gets hard-truncated mid-JSON, which parse_json_safely then
+        # silently swallows into {} (see the warning below). 1200 leaves prompt +
+        # completion comfortably under Groq's free-tier 6000 TPM cap for a single
+        # request; NVIDIA (no such cap) gets the same budget.
+        text = _llm(prompt, max_tokens=1200)
         # Capture which provider carried the call + the human-readable notice
         # (rate-limit / fallback path) — read-once, so grab them now.
         provider = last_llm_provider()
@@ -826,7 +833,15 @@ def score_dimensions(state: LeadState) -> LeadState:
                     "scored_by": _SCORED_BY_FOR_PROVIDER.get(provider, "groq_holistic"),
                     "score_notice": notice,
                 }
-            logger.warning("Holistic LLM returned no usable breakdown; using deterministic dimensions.")
+            # Previously this warning gave no way to tell "malformed JSON" from
+            # "truncated mid-object" apart, or to see what the model actually
+            # said — log a preview so a future regression like the max_tokens
+            # one above is diagnosable instead of silently invisible.
+            logger.warning(
+                "Holistic LLM (provider=%s) returned no usable breakdown; using "
+                "deterministic dimensions. Raw response (first 500 chars): %r",
+                provider, (text or "")[:500],
+            )
 
     # Deterministic fallback — reuse the per-dimension nodes (each LLM node has
     # its own heuristic fallback, so this works with zero config too).

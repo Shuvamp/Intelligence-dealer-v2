@@ -3,10 +3,10 @@ import logging
 from datetime import datetime, timezone
 
 import httpx
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel
 
+from app.auth import AuthContext, get_current_user
 from app.config import FRONTEND_URL
 from app.services import channel_store, instagram_analytics_store as analytics_store
 from app.services.instagram import (
@@ -19,16 +19,10 @@ from app.services.instagram import (
     get_instagram_username,
     get_long_lived_token,
     get_media_comments,
-    get_token_debug_info,
 )
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
-
-# Short-lived token cache: tenant_id → long_lived_token
-# Populated after step 2 of the callback so /debug can use it without DB.
-# TTL matches long-lived token (~60 days) but in-memory so clears on restart.
-_last_token: dict[str, str] = {}
 
 _CHANNELS_PATH = "/connected-channels"
 
@@ -49,33 +43,21 @@ def _channels_url(suffix: str = "") -> str:
     return f"{FRONTEND_URL}{_CHANNELS_PATH}{suffix}"
 
 
-# ── Request models ────────────────────────────────────────────────────────────
-
-class SyncRequest(BaseModel):
-    tenant_id: str
-
-
-class DisconnectRequest(BaseModel):
-    tenant_id: str
-    channel_id: str = "instagram"
-
-
 # ── Endpoints ─────────────────────────────────────────────────────────────────
 
 @router.get("/connect")
-async def instagram_connect(tenant_id: str = Query(..., description="Tenant UUID")):
+async def instagram_connect(auth: AuthContext = Depends(get_current_user)):
     """
-    Start the Meta OAuth flow.
+    Start the Meta OAuth flow for the caller's own tenant.
     Generates a random state token (CSRF protection), stores tenant mapping,
-    then 302-redirects the browser to Facebook login.
+    and returns the Meta consent URL as JSON — the browser does the actual
+    top-level navigation (window.location.href = oauth_url) client-side,
+    since a redirect response can't carry the caller's Authorization header.
     """
-    if not tenant_id:
-        raise HTTPException(status_code=400, detail="tenant_id is required")
-
-    state = create_oauth_state(tenant_id)
+    state = create_oauth_state(auth.tenant_id)
     oauth_url = build_oauth_url(state=state)
-    logger.info("[oauth:connect] tenant=%s state=%s…", tenant_id, state[:8])
-    return RedirectResponse(url=oauth_url, status_code=302)
+    logger.info("[oauth:connect] tenant=%s state=%s…", auth.tenant_id, state[:8])
+    return {"oauth_url": oauth_url}
 
 
 @router.get("/callback")
@@ -87,7 +69,11 @@ async def instagram_callback(
     error_description: str = Query(None),
 ):
     """
-    Meta OAuth callback.
+    Meta OAuth callback — inherently unauthenticated (Meta's own top-level
+    browser redirect, no Authorization header possible). Tenant identity comes
+    only from the server-side `state` token created in /connect above, never
+    from a client-supplied parameter here.
+
     Validates CSRF state, exchanges code for token, fetches Instagram account,
     saves to DB, then redirects browser back to the frontend channels page.
 
@@ -132,7 +118,6 @@ async def instagram_callback(
         # 2. Upgrade → long-lived user token (~60 days)
         logger.debug("[oauth:step2] upgrading to long-lived token")
         long_token = await get_long_lived_token(short_token)
-        _last_token[tenant_id] = long_token  # cache for /debug endpoint
 
         # 3. Fetch Facebook Pages the user manages
         logger.debug("[oauth:step3] fetching Facebook Pages")
@@ -165,7 +150,9 @@ async def instagram_callback(
         username = await get_instagram_username(ig_id, page_token)
         logger.info("[oauth:step5] resolved @%s (ig_id=%s)", username, ig_id)
 
-        # 6. Persist connection
+        # 6. Persist connection — service key deliberately: this is a top-level
+        # redirect from Meta, no app-issued Authorization header exists at this
+        # instant. Tenant identity was already authenticated via `state` above.
         await channel_store.upsert(
             tenant_id, "instagram",
             handle=f"@{username}" if username else None,
@@ -196,9 +183,9 @@ async def instagram_callback(
 
 
 @router.get("/status")
-async def instagram_status(tenant_id: str = Query(...)):
-    """Return the current Instagram connection status for a tenant."""
-    row = await channel_store.get(tenant_id, "instagram")
+async def instagram_status(auth: AuthContext = Depends(get_current_user)):
+    """Return the current Instagram connection status for the caller's tenant."""
+    row = await channel_store.get(auth.tenant_id, "instagram", token=auth.token)
     if not row:
         return {"connected": False, "handle": None, "last_sync": None}
     return {
@@ -212,12 +199,12 @@ async def instagram_status(tenant_id: str = Query(...)):
 
 
 @router.post("/sync")
-async def instagram_sync(req: SyncRequest):
+async def instagram_sync(auth: AuthContext = Depends(get_current_user)):
     """
-    Update the last_sync timestamp for a tenant's Instagram connection.
+    Update the last_sync timestamp for the caller's tenant's Instagram connection.
     Returns 404 if no active connection exists.
     """
-    row = await channel_store.get(req.tenant_id, "instagram")
+    row = await channel_store.get(auth.tenant_id, "instagram", token=auth.token)
     if not row:
         raise HTTPException(status_code=404, detail="No Instagram connection found")
     if row.get("status") != "connected":
@@ -226,15 +213,15 @@ async def instagram_sync(req: SyncRequest):
         raise HTTPException(status_code=401, detail="Access token missing or expired — please reconnect")
 
     now = datetime.now(timezone.utc).isoformat()
-    await channel_store.update(req.tenant_id, "instagram", last_sync=now)
+    await channel_store.update(auth.tenant_id, "instagram", token=auth.token, last_sync=now)
     return {"status": "success", "last_sync": now}
 
 
 @router.get("/insights")
 async def instagram_insights(
-    tenant_id: str = Query(...),
     date_from: str | None = Query(None),
     date_to: str | None = Query(None),
+    auth: AuthContext = Depends(get_current_user),
 ):
     """
     Instagram insights read from stored snapshots (written by the background
@@ -254,17 +241,17 @@ async def instagram_insights(
         "topPosts": [], "posts": [],
     }
 
-    row = await channel_store.get(tenant_id, "instagram")
+    row = await channel_store.get(auth.tenant_id, "instagram", token=auth.token)
     if not row or row.get("status") != "connected" or not row.get("access_token"):
         return empty
 
-    posts = await analytics_store.get_posts_for_tenant(tenant_id)
+    posts = await analytics_store.get_posts_for_tenant(auth.tenant_id)
     if date_from:
         posts = [p for p in posts if (p.get("published_at") or "") >= date_from]
     if date_to:
         posts = [p for p in posts if (p.get("published_at") or "") <= date_to]
 
-    latest_metrics = await analytics_store.get_latest_post_metrics(tenant_id)
+    latest_metrics = await analytics_store.get_latest_post_metrics(auth.tenant_id)
 
     per: list[dict] = []
     likes = comments = 0
@@ -311,86 +298,39 @@ async def instagram_insights(
 
 
 @router.get("/comments")
-async def instagram_comments(tenant_id: str = Query(...), media_id: str = Query(...)):
+async def instagram_comments(media_id: str = Query(...), auth: AuthContext = Depends(get_current_user)):
     """On-demand comment text list for one post — not batched into /insights
     (avoids an N+1 Graph API call per post on every dashboard load/poll tick).
     Called when a user expands a specific post on the dashboard."""
-    row = await channel_store.get(tenant_id, "instagram")
+    row = await channel_store.get(auth.tenant_id, "instagram", token=auth.token)
     if not row or row.get("status") != "connected" or not row.get("access_token"):
         raise HTTPException(status_code=400, detail="Instagram is not connected")
     comments = await get_media_comments(media_id, row["access_token"])
     return {"media_id": media_id, "comments": comments}
 
 
-class RefreshAnalyticsRequest(BaseModel):
-    tenant_id: str
-
-
 @router.post("/analytics/refresh")
-async def instagram_refresh_analytics(req: RefreshAnalyticsRequest):
-    """Manually run one analytics poll for a single tenant (the dashboard's
+async def instagram_refresh_analytics(auth: AuthContext = Depends(get_current_user)):
+    """Manually run one analytics poll for the caller's tenant (the dashboard's
     "Refresh analytics" button) instead of waiting for the next scheduled tick."""
-    row = await channel_store.get(req.tenant_id, "instagram")
+    row = await channel_store.get(auth.tenant_id, "instagram", token=auth.token)
     if not row or row.get("status") != "connected" or not row.get("access_token"):
         raise HTTPException(status_code=400, detail="Instagram is not connected")
     from app.services.instagram_analytics_poller import refresh_tenant
     try:
-        await refresh_tenant(req.tenant_id, row)
+        await refresh_tenant(auth.tenant_id, row)
     except Exception:  # noqa: BLE001
-        logger.exception("[instagram:analytics] manual refresh failed tenant=%s", req.tenant_id)
+        logger.exception("[instagram:analytics] manual refresh failed tenant=%s", auth.tenant_id)
         raise HTTPException(status_code=502, detail="Instagram analytics refresh failed")
     return {"status": "success"}
 
 
 @router.post("/disconnect")
-async def instagram_disconnect(req: DisconnectRequest):
-    """Deactivate a channel connection — clears the token and marks it disconnected."""
-    row = await channel_store.get(req.tenant_id, req.channel_id)
+async def instagram_disconnect(auth: AuthContext = Depends(get_current_user)):
+    """Deactivate the caller's tenant's Instagram connection — clears the
+    token and marks it disconnected."""
+    row = await channel_store.get(auth.tenant_id, "instagram", token=auth.token)
     if not row:
-        raise HTTPException(status_code=404, detail=f"No {req.channel_id} connection found")
-    await channel_store.update(req.tenant_id, req.channel_id, status="disconnected", access_token="")
-    return {"status": "success", "message": f"{req.channel_id} disconnected"}
-
-
-@router.get("/debug")
-async def instagram_debug(tenant_id: str = Query(...)):
-    """
-    DEV-ONLY diagnostic endpoint.
-    Uses the cached long-lived token from the last OAuth callback to call:
-      - /me            → confirm token is valid
-      - /debug_token   → show granted scopes
-      - /me/accounts   → list Facebook Pages
-
-    Hit this immediately after an OAuth callback to diagnose no_pages errors.
-    Usage: GET http://localhost:8000/api/instagram/debug?tenant_id=<your-tenant-id>
-    """
-    token = _last_token.get(tenant_id)
-    if not token:
-        raise HTTPException(
-            status_code=404,
-            detail=(
-                "No cached token for this tenant. "
-                "Complete the OAuth flow first, then hit this endpoint immediately."
-            ),
-        )
-    try:
-        debug_info = await get_token_debug_info(token)
-        pages = await get_facebook_pages(token)
-        return {
-            "diagnosis": {
-                "token_valid": debug_info["token_debug"].get("is_valid"),
-                "granted_scopes": debug_info["token_debug"].get("scopes", []),
-                "pages_show_list_granted": "pages_show_list" in debug_info["token_debug"].get("scopes", []),
-                "facebook_pages_found": len(pages),
-                "pages": [{"id": p["id"], "name": p["name"]} for p in pages],
-            },
-            "fix_guide": {
-                "no_pages_show_list": "Scope not granted. Delete app, re-authorize, make sure not to uncheck 'Manage your Pages' in the OAuth dialog.",
-                "pages_empty_but_scope_ok": "Account has no Facebook Pages OR app is in Development mode and this user is not an admin/tester of the Meta app.",
-                "app_in_dev_mode": "Go to Meta Developer Console → App → Roles → Add your account as Tester or Developer. Or switch app to Live mode.",
-                "create_page": "Create a Facebook Page at facebook.com/pages/create, then link an Instagram Business/Creator account via Settings > Instagram.",
-            },
-            **debug_info,
-        }
-    except httpx.HTTPStatusError as exc:
-        raise HTTPException(status_code=502, detail=f"Meta API error: {exc.response.text}")
+        raise HTTPException(status_code=404, detail="No instagram connection found")
+    await channel_store.update(auth.tenant_id, "instagram", token=auth.token, status="disconnected", access_token="")
+    return {"status": "success", "message": "instagram disconnected"}

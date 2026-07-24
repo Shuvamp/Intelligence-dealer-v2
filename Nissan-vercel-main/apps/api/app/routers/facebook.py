@@ -6,8 +6,8 @@ paths the Connected Channels page expects exist: connect, callback, status,
 disconnect under /api/facebook.
 
 Flow (Facebook Login for Business, driven by FACEBOOK_CONFIG_ID):
-  1. Browser  → GET  /api/facebook/connect?tenant_id=<uuid>
-  2. Backend  → 302  → https://www.facebook.com/{v}/dialog/oauth?config_id=...
+  1. Browser  → GET  /api/facebook/connect (Bearer token; tenant resolved server-side)
+  2. Backend  → JSON {oauth_url} → browser navigates → https://www.facebook.com/{v}/dialog/oauth?config_id=...
   3. User     → logs into Facebook, picks a Page, approves permissions
   4. Meta     → 302  → GET /api/facebook/callback?code=XXX&state=XXX
   5. Backend  → exchanges code for tokens, fetches the user's Facebook Pages
@@ -24,10 +24,10 @@ import logging
 from datetime import datetime, timezone
 
 import httpx
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import HTMLResponse, RedirectResponse
-from pydantic import BaseModel
 
+from app.auth import AuthContext, get_current_user
 from app.config import FACEBOOK_PAGE_REDIRECT_URI, FRONTEND_URL
 from app.services import channel_store
 from app.services.facebook import (
@@ -56,12 +56,15 @@ def _js(s: str) -> str:
 
 
 @router.get("/connect")
-async def facebook_connect(tenant_id: str = Query(..., description="Tenant UUID")):
-    """Step 1 — start the Facebook Login for Business flow."""
-    state = create_oauth_state(tenant_id)
+async def facebook_connect(auth: AuthContext = Depends(get_current_user)):
+    """Step 1 — start the Facebook Login for Business flow for the caller's
+    own tenant. Returns the consent URL as JSON — the browser does the actual
+    top-level navigation client-side, since a redirect response can't carry
+    the caller's Authorization header."""
+    state = create_oauth_state(auth.tenant_id)
     oauth_url = build_oauth_url(state)
-    logger.info("[facebook:connect] tenant=%s state_prefix=%s → redirecting to Meta", tenant_id, state[:8])
-    return RedirectResponse(url=oauth_url, status_code=302)
+    logger.info("[facebook:connect] tenant=%s state_prefix=%s → issuing Meta consent URL", auth.tenant_id, state[:8])
+    return {"oauth_url": oauth_url}
 
 
 @router.get("/callback")
@@ -238,9 +241,9 @@ if (window.opener && !window.opener.closed) {{
 
 
 @router.get("/status")
-async def facebook_status(tenant_id: str = Query(...)):
-    """Return the current Facebook connection status for a tenant."""
-    row = await channel_store.get(tenant_id, "facebook")
+async def facebook_status(auth: AuthContext = Depends(get_current_user)):
+    """Return the current Facebook connection status for the caller's tenant."""
+    row = await channel_store.get(auth.tenant_id, "facebook", token=auth.token)
     if not row or row.get("status") != "connected":
         return {"connected": False, "handle": None, "last_sync": None, "page_id": None, "page_name": None}
     return {
@@ -252,16 +255,13 @@ async def facebook_status(tenant_id: str = Query(...)):
     }
 
 
-class DisconnectRequest(BaseModel):
-    tenant_id: str
-
-
 @router.post("/disconnect")
-async def facebook_disconnect(req: DisconnectRequest):
-    """Deactivate the connection — clears the token and marks it disconnected."""
-    row = await channel_store.get(req.tenant_id, "facebook")
+async def facebook_disconnect(auth: AuthContext = Depends(get_current_user)):
+    """Deactivate the caller's tenant's connection — clears the token and
+    marks it disconnected."""
+    row = await channel_store.get(auth.tenant_id, "facebook", token=auth.token)
     if not row:
         raise HTTPException(status_code=404, detail="No Facebook connection found")
-    await channel_store.update(req.tenant_id, "facebook", status="disconnected", access_token="")
-    logger.info("[facebook:disconnect] tenant=%s", req.tenant_id)
+    await channel_store.update(auth.tenant_id, "facebook", token=auth.token, status="disconnected", access_token="")
+    logger.info("[facebook:disconnect] tenant=%s", auth.tenant_id)
     return {"status": "success", "message": "Facebook disconnected"}

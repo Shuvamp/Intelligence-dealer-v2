@@ -4,20 +4,17 @@ import {
 } from 'recharts'
 import { TrendingUp, BarChart3, PieChart as PieIcon, Info } from 'lucide-react'
 import type { AnalyticsTrendPoint, AnalyticsChannelVolume } from '#/lib/marketing'
+import { CHANNEL_META, channelLabel } from '#/lib/channels'
 
 const BRAND = '#C3002F'
 
-export const CHANNEL_COLORS: Record<string, string> = {
-  instagram: '#E1306C',
-  facebook: '#1877F2',
-  linkedin: '#0A66C2',
-  google_business: '#34A853',
-  whatsapp: '#25D366',
-  x: '#111111',
-}
-const channelLabel = (c: string) =>
-  ({ instagram: 'Instagram', facebook: 'Facebook', linkedin: 'LinkedIn', google_business: 'Google Business', whatsapp: 'WhatsApp', x: 'X' } as Record<string, string>)[c]
-  ?? c.charAt(0).toUpperCase() + c.slice(1)
+// Re-exported (also used by components/dashboard/MarketingPulse.tsx) — kept
+// as a plain color-only map for backward compat, but now derived from the
+// shared CHANNEL_META so it can't drift again (this used to have X at
+// #111111 while every other copy used #000000).
+export const CHANNEL_COLORS: Record<string, string> = Object.fromEntries(
+  Object.entries(CHANNEL_META).map(([key, meta]) => [key, meta.color]),
+)
 
 const compact = (n: number) =>
   n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1_000 ? `${(n / 1_000).toFixed(1)}k` : String(n)

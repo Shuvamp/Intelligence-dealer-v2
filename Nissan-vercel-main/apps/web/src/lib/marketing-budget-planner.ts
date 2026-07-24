@@ -5,19 +5,7 @@
  * comparison table, an executable task list, and strategic recommendations.
  */
 import { createServerFn } from '@tanstack/react-start'
-import { getSupabaseServerClient } from './supabase.server'
-
-const AGENT_BASE = (import.meta.env.VITE_AGENT_API_URL as string | undefined) ?? 'http://localhost:8000'
-
-async function tenantId(supabase: ReturnType<typeof getSupabaseServerClient>) {
-  const {
-    data: { user },
-  } = await supabase.auth.getUser()
-  if (!user) throw new Error('Not authenticated')
-  const { data } = await supabase.from('users').select('tenant_id').eq('id', user.id).single()
-  if (!data?.tenant_id) throw new Error('User has no tenant')
-  return data.tenant_id as string
-}
+import { agentFetchJson } from './agent-client'
 
 export type BudgetPriority = 'high' | 'medium' | 'low'
 export type OptimizedStatus = 'included' | 'deferred' | 'excluded'
@@ -139,14 +127,10 @@ export interface PlanBudgetInput {
 export const planBudget = createServerFn({ method: 'POST' })
   .validator((d: PlanBudgetInput) => d)
   .handler(async ({ data }): Promise<BudgetPlanResult> => {
-    const supabase = getSupabaseServerClient()
-    const tenant_id = await tenantId(supabase)
-
-    const res = await fetch(`${AGENT_BASE}/marketing-budget-planner/plan`, {
+    return agentFetchJson<BudgetPlanResult>('/marketing-budget-planner/plan', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        tenant_id,
         context_id: data.context_id,
         user_budget: data.user_budget,
         objective: data.objective,
@@ -158,9 +142,4 @@ export const planBudget = createServerFn({ method: 'POST' })
         skip_llm: data.skip_llm ?? false,
       }),
     })
-    if (!res.ok) {
-      const err = (await res.json().catch(() => ({ detail: 'Failed to generate budget plan' }))) as { detail?: string }
-      throw new Error(typeof err.detail === 'string' ? err.detail : 'Failed to generate budget plan')
-    }
-    return res.json() as Promise<BudgetPlanResult>
   })

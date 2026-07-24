@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import json
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from app.auth import AuthContext, get_current_user
 from agents.website_extraction.service import (
     ContextNotEligible,
     create_extraction,
@@ -27,7 +28,6 @@ router = APIRouter()
 # ── Request / Response models ────────────────────────────────────────────────
 
 class CreateExtractionRequest(BaseModel):
-    tenant_id: str
     context_id: str
 
 
@@ -64,7 +64,7 @@ def _row_to_response(row: dict) -> ExtractionResponse:
 # ── Endpoints ─────────────────────────────────────────────────────────────────
 
 @router.post("/extractions", response_model=ExtractionResponse)
-async def create_extraction_endpoint(body: CreateExtractionRequest) -> ExtractionResponse:
+async def create_extraction_endpoint(body: CreateExtractionRequest, auth: AuthContext = Depends(get_current_user)) -> ExtractionResponse:
     """Fire-and-forget: creates a `queued` row and starts the crawl in the
     background, returning immediately. Poll GET /extractions/{id} for
     progress/result. NOTE: calling this and GET /extractions/stream for the
@@ -72,7 +72,7 @@ async def create_extraction_endpoint(body: CreateExtractionRequest) -> Extractio
     self-contained execution, same as this codebase's existing
     POST /followup/{lead_id} + GET /followup/{lead_id}/stream precedent."""
     try:
-        row = await create_extraction(body.tenant_id, body.context_id)
+        row = await create_extraction(auth.tenant_id, body.context_id)
     except ContextNotEligible as e:
         raise HTTPException(status_code=400, detail=str(e))
     return _row_to_response(row)
@@ -80,9 +80,10 @@ async def create_extraction_endpoint(body: CreateExtractionRequest) -> Extractio
 
 @router.get("/extractions", response_model=list[ExtractionResponse])
 async def list_extractions_endpoint(
-    tenant_id: str, context_id: str | None = None, status: str | None = None, limit: int = 50,
+    context_id: str | None = None, status: str | None = None, limit: int = 50,
+    auth: AuthContext = Depends(get_current_user),
 ) -> list[ExtractionResponse]:
-    rows = await list_extractions(tenant_id, context_id, status, limit)
+    rows = await list_extractions(auth.tenant_id, context_id, status, limit)
     return [_row_to_response(r) for r in rows]
 
 
@@ -92,10 +93,11 @@ async def list_extractions_endpoint(
 # would otherwise greedily match "/extractions/stream" with
 # extraction_id="stream".
 @router.get("/extractions/stream")
-async def stream_extraction_endpoint(context_id: str, tenant_id: str):
+async def stream_extraction_endpoint(context_id: str, auth: AuthContext = Depends(get_current_user)):
     """SSE — live per-node progress. Creates its OWN extraction row
     (independent of POST /extractions, see its docstring) and streams
     `event: node` per completed graph node, ending with `event: result`."""
+    tenant_id = auth.tenant_id
     try:
         row = await prepare_extraction(tenant_id, context_id)
     except ContextNotEligible as e:
@@ -126,8 +128,8 @@ async def stream_extraction_endpoint(context_id: str, tenant_id: str):
 
 
 @router.get("/extractions/{extraction_id}", response_model=ExtractionResponse)
-async def get_extraction_endpoint(extraction_id: str, tenant_id: str) -> ExtractionResponse:
-    row = await get_extraction(extraction_id, tenant_id)
+async def get_extraction_endpoint(extraction_id: str, auth: AuthContext = Depends(get_current_user)) -> ExtractionResponse:
+    row = await get_extraction(extraction_id, auth.tenant_id)
     if not row:
         raise HTTPException(status_code=404, detail=f"Extraction {extraction_id} not found")
     return _row_to_response(row)

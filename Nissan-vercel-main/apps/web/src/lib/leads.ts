@@ -1,5 +1,6 @@
 import { createServerFn } from '@tanstack/react-start'
 import { getSupabaseServerClient } from './supabase.server'
+import { agentFetch } from './agent-client'
 import {
   BOARD_COLUMN_FOR_STAGE,
   BOARD_STAGES,
@@ -151,8 +152,7 @@ export const updateLeadStage = createServerFn({ method: 'POST' })
     // refresh in real time. Never let a broadcast failure fail the mutation
     // itself — the DB write above is already done and is the source of truth.
     try {
-      const apiUrl = process.env.VITE_AGENT_API_URL ?? 'http://localhost:8000'
-      await fetch(`${apiUrl}/events/stage-change`, {
+      await agentFetch('/events/stage-change', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

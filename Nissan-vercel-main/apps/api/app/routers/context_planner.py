@@ -8,9 +8,10 @@ from __future__ import annotations
 
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+from app.auth import AuthContext, get_current_user
 from agents.context_planner.service import create_context, get_context, list_contexts
 
 router = APIRouter()
@@ -19,7 +20,6 @@ router = APIRouter()
 # ── Request / Response models ────────────────────────────────────────────────
 
 class CreateContextRequest(BaseModel):
-    tenant_id: str
     input_type: Literal["url", "manual"]
     url: str | None = None
     company_name: str | None = None
@@ -95,7 +95,7 @@ def _row_to_response(row: dict) -> ContextResponse:
 # ── Endpoints ─────────────────────────────────────────────────────────────────
 
 @router.post("/contexts", response_model=ContextResponse)
-async def create_context_endpoint(body: CreateContextRequest) -> ContextResponse:
+async def create_context_endpoint(body: CreateContextRequest, auth: AuthContext = Depends(get_current_user)) -> ContextResponse:
     manual = {
         "company_name": body.company_name,
         "website": body.website,
@@ -106,7 +106,7 @@ async def create_context_endpoint(body: CreateContextRequest) -> ContextResponse
         "description": body.description,
     }
     state = await create_context(
-        tenant_id=body.tenant_id,
+        tenant_id=auth.tenant_id,
         input_type=body.input_type,
         raw_url=body.url,
         manual=manual,
@@ -115,8 +115,8 @@ async def create_context_endpoint(body: CreateContextRequest) -> ContextResponse
 
 
 @router.get("/contexts/{context_id}", response_model=ContextResponse)
-async def get_context_endpoint(context_id: str, tenant_id: str) -> ContextResponse:
-    row = await get_context(context_id, tenant_id)
+async def get_context_endpoint(context_id: str, auth: AuthContext = Depends(get_current_user)) -> ContextResponse:
+    row = await get_context(context_id, auth.tenant_id)
     if not row:
         raise HTTPException(status_code=404, detail=f"Context {context_id} not found")
     return _row_to_response(row)
@@ -124,7 +124,7 @@ async def get_context_endpoint(context_id: str, tenant_id: str) -> ContextRespon
 
 @router.get("/contexts", response_model=list[ContextResponse])
 async def list_contexts_endpoint(
-    tenant_id: str, status: str | None = None, limit: int = 50
+    status: str | None = None, limit: int = 50, auth: AuthContext = Depends(get_current_user)
 ) -> list[ContextResponse]:
-    rows = await list_contexts(tenant_id, status, limit)
+    rows = await list_contexts(auth.tenant_id, status, limit)
     return [_row_to_response(row) for row in rows]

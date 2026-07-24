@@ -10,10 +10,11 @@ from __future__ import annotations
 
 import json
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from app.auth import AuthContext, get_current_user
 from agents.report_generator.service import (
     ReportNotEligible,
     create_report,
@@ -40,7 +41,6 @@ _NODE_LABELS = {name: label for name, label in _NODE_STAGES}
 # ── Request / Response models ────────────────────────────────────────────────
 
 class CreateReportRequest(BaseModel):
-    tenant_id: str
     extraction_id: str
 
 
@@ -89,7 +89,7 @@ def _row_to_response(row: dict) -> ReportResponse:
 # ── Endpoints ─────────────────────────────────────────────────────────────────
 
 @router.post("/reports", response_model=ReportResponse)
-async def create_report_endpoint(body: CreateReportRequest) -> ReportResponse:
+async def create_report_endpoint(body: CreateReportRequest, auth: AuthContext = Depends(get_current_user)) -> ReportResponse:
     """Fire-and-forget: validates a latest-ready recommendation report (Phase
     6 anchor) exists for `extraction_id`, creates a `queued` row, and runs
     the 6-node report pipeline in the background, returning immediately. Poll
@@ -97,7 +97,7 @@ async def create_report_endpoint(body: CreateReportRequest) -> ReportResponse:
     GET /reports/stream for the same extraction_id generates two independent
     reports (two rows) — mirrors the POST + /stream precedent of prior phases."""
     try:
-        row = await create_report(body.tenant_id, body.extraction_id)
+        row = await create_report(auth.tenant_id, body.extraction_id)
     except ReportNotEligible as e:
         raise HTTPException(status_code=400, detail=str(e))
     return _row_to_response(row)
@@ -105,10 +105,10 @@ async def create_report_endpoint(body: CreateReportRequest) -> ReportResponse:
 
 @router.get("/reports", response_model=list[ReportResponse])
 async def list_reports_endpoint(
-    tenant_id: str, extraction_id: str | None = None, context_id: str | None = None,
-    status: str | None = None, limit: int = 50,
+    extraction_id: str | None = None, context_id: str | None = None,
+    status: str | None = None, limit: int = 50, auth: AuthContext = Depends(get_current_user),
 ) -> list[ReportResponse]:
-    rows = await list_reports(tenant_id, extraction_id, context_id, status, limit)
+    rows = await list_reports(auth.tenant_id, extraction_id, context_id, status, limit)
     return [_row_to_response(r) for r in rows]
 
 
@@ -116,10 +116,11 @@ async def list_reports_endpoint(
 # "/reports/{report_id}" route below — FastAPI/Starlette matches routes in
 # registration order (the exact bug Phase 2's /extractions/stream hit).
 @router.get("/reports/stream")
-async def stream_report_endpoint(extraction_id: str, tenant_id: str):
+async def stream_report_endpoint(extraction_id: str, auth: AuthContext = Depends(get_current_user)):
     """SSE — live per-pipeline-stage progress (6 stages). Creates its OWN
     report row (independent of POST /reports) and streams `event: node` per
     completed stage, ending with `event: result`."""
+    tenant_id = auth.tenant_id
     try:
         prepared = await prepare_report(tenant_id, extraction_id)
     except ReportNotEligible as e:
@@ -156,8 +157,8 @@ async def stream_report_endpoint(extraction_id: str, tenant_id: str):
 
 
 @router.get("/reports/{report_id}", response_model=ReportResponse)
-async def get_report_endpoint(report_id: str, tenant_id: str) -> ReportResponse:
-    row = await get_report(report_id, tenant_id)
+async def get_report_endpoint(report_id: str, auth: AuthContext = Depends(get_current_user)) -> ReportResponse:
+    row = await get_report(report_id, auth.tenant_id)
     if not row:
         raise HTTPException(status_code=404, detail=f"Report {report_id} not found")
     return _row_to_response(row)

@@ -1,9 +1,9 @@
 """Assignment write actions — port of the old Node dev-shim's 4 endpoints
 (apps/local-api/agents/assignmentAgent.js + assignmentAgentGraph.js) onto
 FastAPI-over-Supabase. Called by apps/web/src/lib/assignments.ts, which sends
-only a Bearer token (no tenant_id in the body) — tenant_id is resolved
-server-side from the token here, mirroring assignments.ts's own tenantId()
-helper (Supabase auth user -> public.users.tenant_id, else the demo tenant).
+a Bearer token — tenant_id is resolved server-side from the verified token
+(app/auth.py::get_current_user), never trusted from the client and never
+defaulted to a demo tenant on failure.
 """
 from __future__ import annotations
 
@@ -12,53 +12,21 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 import httpx
-from fastapi import APIRouter, Header
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
-from app.config import SUPABASE_URL, SUPABASE_SERVICE_KEY
+from app.auth import AuthContext, get_current_user
+from app.config import SUPABASE_URL
+from app.supabase_client import rls_headers
 from agents.assignment.agent import AssignmentAgent
 from agents.assignment.database import Database
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-_KEY = SUPABASE_SERVICE_KEY
-DEMO_TENANT_ID = "11111111-1111-1111-1111-111111111111"
-
-
-def _headers(prefer: str = "return=representation") -> dict:
-    return {
-        "apikey": _KEY,
-        "Authorization": f"Bearer {_KEY}",
-        "Content-Type": "application/json",
-        "Prefer": prefer,
-    }
-
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-async def _resolve_tenant_id(authorization: str | None) -> str:
-    if not authorization:
-        return DEMO_TENANT_ID
-    async with httpx.AsyncClient(base_url=SUPABASE_URL, timeout=15) as c:
-        try:
-            u = await c.get("/auth/v1/user", headers={"apikey": _KEY, "Authorization": authorization})
-            u.raise_for_status()
-            user_id = u.json().get("id")
-            if not user_id:
-                return DEMO_TENANT_ID
-            r = await c.get(
-                "/rest/v1/users",
-                headers=_headers(),
-                params={"id": f"eq.{user_id}", "select": "tenant_id"},
-            )
-            r.raise_for_status()
-            rows = r.json()
-            return rows[0]["tenant_id"] if rows else DEMO_TENANT_ID
-        except Exception:
-            return DEMO_TENANT_ID
 
 
 class AssignLeadRequest(BaseModel):
@@ -76,27 +44,26 @@ class DeactivateExecutiveRequest(BaseModel):
 
 
 @router.post("/assign-lead")
-async def assign_lead(req: AssignLeadRequest, authorization: str | None = Header(None)):
-    tenant_id = await _resolve_tenant_id(authorization)
-    agent = AssignmentAgent(Database())
+async def assign_lead(req: AssignLeadRequest, auth: AuthContext = Depends(get_current_user)):
+    agent = AssignmentAgent(Database(token=auth.token))
     try:
-        return await agent.assign_lead_with_graph(tenant_id, {"lead_id": req.lead_id, "score": req.score})
+        return await agent.assign_lead_with_graph(auth.tenant_id, {"lead_id": req.lead_id, "score": req.score})
     except Exception as err:  # noqa: BLE001
         logger.exception("[assign-lead] failed")
         return {"success": False, "message": f"Assignment failed: {err}"}
 
 
 @router.post("/complete-lead")
-async def complete_lead(req: CompleteLeadRequest, authorization: str | None = Header(None)):
-    tenant_id = await _resolve_tenant_id(authorization)
+async def complete_lead(req: CompleteLeadRequest, auth: AuthContext = Depends(get_current_user)):
+    headers = rls_headers(auth.token)
     async with httpx.AsyncClient(base_url=SUPABASE_URL, timeout=15) as c:
         try:
             await c.post(
                 "/rest/v1/lead_completions",
-                headers=_headers("return=minimal"),
+                headers={**headers, "Prefer": "return=minimal"},
                 json={
                     "completion_id": str(uuid4()),
-                    "tenant_id": tenant_id,
+                    "tenant_id": auth.tenant_id,
                     "lead_id": req.lead_id,
                     "executive_id": req.executive_id,
                     "completed_at": _now(),
@@ -105,7 +72,7 @@ async def complete_lead(req: CompleteLeadRequest, authorization: str | None = He
 
             cur = await c.get(
                 "/rest/v1/sales_executives",
-                headers=_headers(),
+                headers=headers,
                 params={"id": f"eq.{req.executive_id}", "select": "name,current_lead_count"},
             )
             cur.raise_for_status()
@@ -114,17 +81,17 @@ async def complete_lead(req: CompleteLeadRequest, authorization: str | None = He
 
             await c.patch(
                 "/rest/v1/sales_executives",
-                headers=_headers("return=minimal"),
+                headers={**headers, "Prefer": "return=minimal"},
                 params={"id": f"eq.{req.executive_id}"},
                 json={"current_lead_count": max(0, exec_row["current_lead_count"] - 1)},
             )
 
             await c.post(
                 "/rest/v1/assignment_notifications",
-                headers=_headers("return=minimal"),
+                headers={**headers, "Prefer": "return=minimal"},
                 json={
                     "notification_id": str(uuid4()),
-                    "tenant_id": tenant_id,
+                    "tenant_id": auth.tenant_id,
                     "lead_id": req.lead_id,
                     "executive_id": req.executive_id,
                     "event_type": "lead_completed",
@@ -140,20 +107,20 @@ async def complete_lead(req: CompleteLeadRequest, authorization: str | None = He
 
 
 @router.post("/deactivate-executive")
-async def deactivate_executive(req: DeactivateExecutiveRequest, authorization: str | None = Header(None)):
-    tenant_id = await _resolve_tenant_id(authorization)
+async def deactivate_executive(req: DeactivateExecutiveRequest, auth: AuthContext = Depends(get_current_user)):
+    headers = rls_headers(auth.token)
     async with httpx.AsyncClient(base_url=SUPABASE_URL, timeout=15) as c:
         try:
             await c.patch(
                 "/rest/v1/sales_executives",
-                headers=_headers("return=minimal"),
+                headers={**headers, "Prefer": "return=minimal"},
                 params={"id": f"eq.{req.executive_id}"},
                 json={"status": "inactive"},
             )
 
             name_r = await c.get(
                 "/rest/v1/sales_executives",
-                headers=_headers(),
+                headers=headers,
                 params={"id": f"eq.{req.executive_id}", "select": "name"},
             )
             name_r.raise_for_status()
@@ -162,9 +129,9 @@ async def deactivate_executive(req: DeactivateExecutiveRequest, authorization: s
 
             assigned_r = await c.get(
                 "/rest/v1/lead_assignments",
-                headers=_headers(),
+                headers=headers,
                 params={
-                    "tenant_id": f"eq.{tenant_id}",
+                    "tenant_id": f"eq.{auth.tenant_id}",
                     "executive_id": f"eq.{req.executive_id}",
                     "select": "lead_id,score",
                 },
@@ -172,8 +139,8 @@ async def deactivate_executive(req: DeactivateExecutiveRequest, authorization: s
             assigned_r.raise_for_status()
             completed_r = await c.get(
                 "/rest/v1/lead_completions",
-                headers=_headers(),
-                params={"tenant_id": f"eq.{tenant_id}", "select": "lead_id"},
+                headers=headers,
+                params={"tenant_id": f"eq.{auth.tenant_id}", "select": "lead_id"},
             )
             completed_r.raise_for_status()
             completed_ids = {row["lead_id"] for row in completed_r.json()}
@@ -181,14 +148,14 @@ async def deactivate_executive(req: DeactivateExecutiveRequest, authorization: s
 
             await c.patch(
                 "/rest/v1/sales_executives",
-                headers=_headers("return=minimal"),
+                headers={**headers, "Prefer": "return=minimal"},
                 params={"id": f"eq.{req.executive_id}"},
                 json={"current_lead_count": 0},
             )
 
-            agent = AssignmentAgent(Database())
+            agent = AssignmentAgent(Database(token=auth.token))
             reassigned_leads = [
-                await agent.assign_lead_with_graph(tenant_id, {"lead_id": ul["lead_id"], "score": ul["score"]})
+                await agent.assign_lead_with_graph(auth.tenant_id, {"lead_id": ul["lead_id"], "score": ul["score"]})
                 for ul in unfinished
             ]
 
@@ -200,10 +167,10 @@ async def deactivate_executive(req: DeactivateExecutiveRequest, authorization: s
                 try:
                     await c.post(
                         "/rest/v1/assignment_notifications",
-                        headers=_headers("return=minimal"),
+                        headers={**headers, "Prefer": "return=minimal"},
                         json={
                             "notification_id": str(uuid4()),
-                            "tenant_id": tenant_id,
+                            "tenant_id": auth.tenant_id,
                             "lead_id": unfinished[0]["lead_id"],
                             "executive_id": req.executive_id,
                             "event_type": "executive_deactivated",
@@ -221,13 +188,15 @@ async def deactivate_executive(req: DeactivateExecutiveRequest, authorization: s
 
 
 @router.post("/notifications/{notification_id}/read")
-async def mark_notification_read(notification_id: str):
+async def mark_notification_read(notification_id: str, auth: AuthContext = Depends(get_current_user)):
     async with httpx.AsyncClient(base_url=SUPABASE_URL, timeout=15) as c:
         try:
             r = await c.patch(
                 "/rest/v1/notifications",
-                headers=_headers("return=minimal"),
-                params={"id": f"eq.{notification_id}"},
+                headers={**rls_headers(auth.token), "Prefer": "return=minimal"},
+                # tenant_id filter is defense in depth on top of RLS — a
+                # cross-tenant id can't be matched even if RLS were misconfigured.
+                params={"id": f"eq.{notification_id}", "tenant_id": f"eq.{auth.tenant_id}"},
                 json={"status": "read"},
             )
             r.raise_for_status()

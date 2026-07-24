@@ -5,8 +5,9 @@ import {
   saveDayContent, saveEventContent, generateDayContent, generateEventContent, suggestField,
   approveCampaign, approveEvent, generatePosterImage, getChannelStatus,
   getCurrentTenantId, uploadContentVideo, saveContentVideoUrl,
-  uploadContentPoster, saveContentPosterUrl,
+  uploadContentPoster, saveContentPosterUrl, checkComplianceForItems,
 } from '#/lib/marketing'
+import { getAgentAccessToken } from '#/lib/agent-client'
 import {
   Zap, RefreshCw, Hash, Image as ImageIcon, ChevronDown, ChevronLeft, ChevronRight, Car, Download, Calendar,
   AlertCircle, Loader2, Sparkles, Save, CheckCircle2, X as XIcon, Plus, Link2, Check, Upload,
@@ -41,14 +42,15 @@ function ContentStudioSkeleton() {
 export const Route = createFileRoute('/_authed/marketing/content-studio')({
   loader: async () => {
     const now = new Date()
-    const [campaigns, campaignDays, monthEvents, channels, tenantId] = await Promise.all([
+    const [campaigns, campaignDays, monthEvents, channels, tenantId, accessToken] = await Promise.all([
       getCampaigns(),
       getDuckCampaignDays(),
       getMonthEvents({ data: { month: now.getMonth() + 1, year: now.getFullYear() } }),
       getChannelStatus(),
       getCurrentTenantId(),
+      getAgentAccessToken(),
     ])
-    return { campaigns, campaignDays, monthEvents, channels, tenantId }
+    return { campaigns, campaignDays, monthEvents, channels, tenantId, accessToken }
   },
   pendingComponent: ContentStudioSkeleton,
   component: ContentStudio,
@@ -280,7 +282,7 @@ function SuggestButton({ busy, onClick, title }: { busy: boolean; onClick: () =>
 const vehicleAssetCache = new Map<string, MediaAsset | null>()
 
 function ContentStudio() {
-  const { campaigns, campaignDays, monthEvents, channels, tenantId } = Route.useLoaderData()
+  const { campaigns, campaignDays, monthEvents, channels, accessToken } = Route.useLoaderData()
   const router = useRouter()
 
   // Only channels the user has actually connected drive the preview picker.
@@ -628,6 +630,14 @@ function ContentStudio() {
     setApproving(true)
     setError(null)
     try {
+      const days = campaignDays.filter((d) => d.campaign_id === selectedCampaign.id)
+      const fallbackChannels = availableChannels.map((c) => c.value)
+      const flags = await checkComplianceForItems(days, fallbackChannels)
+      if (flags.length > 0) {
+        setError(`Brand compliance flagged this campaign — fix before approving:\n${flags.join('\n')}`)
+        setApproving(false)
+        return
+      }
       await approveCampaign({ data: { campaign_id: selectedCampaign.id } })
       await router.navigate({ to: '/marketing/publishing' })
     } catch (e) {
@@ -704,7 +714,7 @@ function ContentStudio() {
     setError(null)
     setPosterUploading(prev => new Set([...prev, key]))
     try {
-      const { path } = await uploadContentPoster(file, {
+      const { path } = await uploadContentPoster(accessToken, file, {
         kind: selectedItem.kind,
         campaign_id: selectedItem.campaign_id,
         day_date: selectedItem.kind === 'day' ? selectedItem.date : undefined,
@@ -737,7 +747,7 @@ function ContentStudio() {
   // shares), YouTube's videos.insert() needs a real video, which nothing here
   // can generate. Uploads straight to FastAPI, then persists the returned URL.
   const handleVideoUpload = async (file: File) => {
-    if (!selectedItem || !tenantId) return
+    if (!selectedItem || !accessToken) return
     if (!file.type.startsWith('video/')) {
       setVideoError('Please choose a video file (mp4, mov, webm, avi, mkv).')
       return
@@ -746,7 +756,7 @@ function ContentStudio() {
     setVideoError(null)
     setVideoUploading(prev => new Set([...prev, key]))
     try {
-      const { video_url } = await uploadContentVideo(tenantId, file)
+      const { video_url } = await uploadContentVideo(accessToken, file)
       await saveContentVideoUrl({
         data: {
           kind: selectedItem.kind,
@@ -827,6 +837,16 @@ function ContentStudio() {
     setApproving(true)
     setError(null)
     try {
+      const fallbackChannels = availableChannels.map((c) => c.value)
+      const flags = await checkComplianceForItems(
+        [{ caption: selectedItem.caption, hashtags: selectedItem.hashtags, selected_channels: selectedChannels }],
+        fallbackChannels,
+      )
+      if (flags.length > 0) {
+        setError(`Brand compliance flagged this post — fix before approving:\n${flags.join('\n')}`)
+        setApproving(false)
+        return
+      }
       await approveEvent({ data: { id: selectedItem.event_id!, post_time: eventTime } })
       await router.navigate({ to: '/marketing/publishing' })
     } catch (e) {

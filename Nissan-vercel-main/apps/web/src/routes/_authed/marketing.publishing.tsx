@@ -11,6 +11,7 @@ import {
 } from 'lucide-react'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '#/components/ui/dialog'
 import { cn } from '#/lib/utils'
+import { CHANNEL_META } from '#/lib/channels'
 
 export const Route = createFileRoute('/_authed/marketing/publishing')({
   loader: async () => {
@@ -21,16 +22,6 @@ export const Route = createFileRoute('/_authed/marketing/publishing')({
   },
   component: Publishing,
 })
-
-// Display metadata for the channels the publisher can target.
-const CHANNEL_META: Record<string, { label: string; color: string }> = {
-  instagram:       { label: 'Instagram',       color: '#E1306C' },
-  facebook:        { label: 'Facebook',        color: '#1877F2' },
-  linkedin:        { label: 'LinkedIn',        color: '#0A66C2' },
-  youtube:         { label: 'YouTube',         color: '#FF0000' },
-  google_business: { label: 'Google Business', color: '#34A853' },
-  whatsapp:        { label: 'WhatsApp',        color: '#25D366' },
-}
 
 // channel_status is a JSON-encoded PublishPlatformResult map, persisted by
 // both the manual "Publish Now" path and the scheduled auto-publisher — see

@@ -3,23 +3,7 @@
  * See docs/planner/01_CONTEXT_PLANNER.md.
  */
 import { createServerFn } from '@tanstack/react-start'
-import { getSupabaseServerClient } from './supabase.server'
-
-// Agent-service base: FastAPI in prod (VITE_AGENT_API_URL); shim-adjacent
-// FastAPI in local dev.
-const AGENT_BASE = (import.meta.env.VITE_AGENT_API_URL as string | undefined) ?? 'http://localhost:8000'
-
-// Login is stubbed in local dev, so server-side there is often no real
-// Supabase session — mirrors lib/assignments.ts's fallback.
-async function tenantId(supabase: ReturnType<typeof getSupabaseServerClient>) {
-  const {
-    data: { user },
-  } = await supabase.auth.getUser()
-  if (!user) throw new Error('Not authenticated')
-  const { data } = await supabase.from('users').select('tenant_id').eq('id', user.id).single()
-  if (!data?.tenant_id) throw new Error('User has no tenant')
-  return data.tenant_id as string
-}
+import { agentFetchJson } from './agent-client'
 
 export interface CreateContextInput {
   input_type: 'url' | 'manual'
@@ -55,31 +39,22 @@ export interface ContextResult {
 export const createContext = createServerFn({ method: 'POST' })
   .validator((d: CreateContextInput) => d)
   .handler(async ({ data }): Promise<ContextResult> => {
-    const supabase = getSupabaseServerClient()
-    const tenant_id = await tenantId(supabase)
-
-    const res = await fetch(`${AGENT_BASE}/context-planner/contexts`, {
+    return agentFetchJson<ContextResult>('/context-planner/contexts', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ tenant_id, ...data }),
+      body: JSON.stringify(data),
     })
-    if (!res.ok) {
-      const err = (await res.json().catch(() => ({ detail: 'Failed to create context' }))) as { detail?: string }
-      throw new Error(typeof err.detail === 'string' ? err.detail : 'Failed to create context')
-    }
-    return res.json() as Promise<ContextResult>
   })
 
 export const listContexts = createServerFn({ method: 'GET' })
   .validator((d: { limit?: number } | undefined) => d ?? {})
   .handler(async ({ data }): Promise<Array<ContextResult>> => {
-    const supabase = getSupabaseServerClient()
-    const tenant_id = await tenantId(supabase)
-
-    const params = new URLSearchParams({ tenant_id, limit: String(data.limit ?? 20) })
-    const res = await fetch(`${AGENT_BASE}/context-planner/contexts?${params}`)
-    if (!res.ok) return []
-    return res.json() as Promise<Array<ContextResult>>
+    const params = new URLSearchParams({ limit: String(data.limit ?? 20) })
+    try {
+      return await agentFetchJson<Array<ContextResult>>(`/context-planner/contexts?${params}`)
+    } catch {
+      return []
+    }
   })
 
 // Added for Phase 4 (SEO Agent) — its dedicated report page needs to fetch a
@@ -88,10 +63,9 @@ export const listContexts = createServerFn({ method: 'GET' })
 export const getContext = createServerFn({ method: 'GET' })
   .validator((d: { context_id: string }) => d)
   .handler(async ({ data }): Promise<ContextResult | null> => {
-    const supabase = getSupabaseServerClient()
-    const tenant_id = await tenantId(supabase)
-
-    const res = await fetch(`${AGENT_BASE}/context-planner/contexts/${data.context_id}?tenant_id=${tenant_id}`)
-    if (!res.ok) return null
-    return res.json() as Promise<ContextResult>
+    try {
+      return await agentFetchJson<ContextResult>(`/context-planner/contexts/${data.context_id}`)
+    } catch {
+      return null
+    }
   })

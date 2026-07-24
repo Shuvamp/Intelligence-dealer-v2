@@ -9,16 +9,16 @@ Groq only refines prose. One bounded LLM call, so POST is synchronous.
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+from app.auth import AuthContext, get_current_user
 from agents.marketing_budget_planner.service import ContextNotFound, plan_budget
 
 router = APIRouter()
 
 
 class PlanRequest(BaseModel):
-    tenant_id: str
     context_id: str
     user_budget: int
     objective: str | None = None                    # lead_generation | vehicle_sales | brand_awareness | website_traffic | customer_engagement
@@ -124,12 +124,12 @@ class PlanResponse(BaseModel):
 
 
 @router.post("/plan", response_model=PlanResponse)
-async def plan_endpoint(body: PlanRequest) -> PlanResponse:
+async def plan_endpoint(body: PlanRequest, auth: AuthContext = Depends(get_current_user)) -> PlanResponse:
     if body.user_budget < 0:
         raise HTTPException(status_code=422, detail="user_budget must be non-negative")
     try:
         result = await plan_budget(
-            body.tenant_id, body.context_id, body.user_budget,
+            auth.tenant_id, body.context_id, body.user_budget,
             objective=body.objective,
             campaign_duration_days=body.campaign_duration_days,
             target_audience=body.target_audience,

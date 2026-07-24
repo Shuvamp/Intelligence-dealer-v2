@@ -2,25 +2,23 @@
 // layer (DuckDB lives in apps/api — no Vite HMR, no WAL corruption). Campaign
 // posts use a separate web-local DuckDB file (no FastAPI endpoint yet); see the
 // Campaign Posts CRUD section below.
+//
+// All three helpers below route through agent-client.ts's agentFetch so every
+// call carries the caller's real session token — /db/* endpoints derive
+// tenant_id from that token (app/auth.py), not from a client-supplied param.
 
-const FASTAPI_URL = (() => {
-  const raw = (
-    (typeof process !== 'undefined' && process.env['FASTAPI_URL']) || 'http://localhost:8000'
-  ).replace(/\/$/, '')
-  // Tolerate a scheme-less env value (e.g. "host.up.railway.app"): fetch/new URL
-  // require a protocol, so default a bare host to https://.
-  return /^https?:\/\//.test(raw) ? raw : `https://${raw}`
-})()
+import { agentFetch } from './agent-client'
 
 async function apiGet<T>(
   path: string,
   params: Record<string, string | number | boolean | null | undefined> = {},
 ): Promise<T> {
-  const url = new URL(FASTAPI_URL + path)
+  const qs = new URLSearchParams()
   for (const [k, v] of Object.entries(params)) {
-    if (v !== undefined && v !== null) url.searchParams.set(k, String(v))
+    if (v !== undefined && v !== null) qs.set(k, String(v))
   }
-  const res = await fetch(url.toString())
+  const suffix = qs.toString() ? `?${qs}` : ''
+  const res = await agentFetch(`${path}${suffix}`)
   if (!res.ok) {
     const body = await res.text().catch(() => res.statusText)
     throw new Error(`[FastAPI] GET ${path} → ${res.status}: ${body}`)
@@ -29,7 +27,7 @@ async function apiGet<T>(
 }
 
 async function apiPost<T = { ok: boolean }>(path: string, body: unknown): Promise<T> {
-  const res = await fetch(FASTAPI_URL + path, {
+  const res = await agentFetch(path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
@@ -45,9 +43,9 @@ async function apiDelete<T = { ok: boolean }>(
   path: string,
   params: Record<string, string> = {},
 ): Promise<T> {
-  const url = new URL(FASTAPI_URL + path)
-  for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v)
-  const res = await fetch(url.toString(), { method: 'DELETE' })
+  const qs = new URLSearchParams(params)
+  const suffix = qs.toString() ? `?${qs}` : ''
+  const res = await agentFetch(`${path}${suffix}`, { method: 'DELETE' })
   if (!res.ok) {
     const text = await res.text().catch(() => res.statusText)
     throw new Error(`[FastAPI] DELETE ${path} → ${res.status}: ${text}`)
@@ -207,6 +205,13 @@ export async function rejectCampaignDb(campaignId: string, tenantId: string): Pr
 export async function publishCampaignDb(campaignId: string, tenantId: string): Promise<void> {
   await apiPost('/db/publishing/publish-campaign', { campaign_id: campaignId, tenant_id: tenantId })
 }
+// Manual "Publish Now" calls this instead of publishCampaignDb when the
+// /api/publish fan-out had zero successful channels — see marketing.ts's
+// publishGroupToConnected. Mirrors the scheduled auto-publisher's own
+// success/failure logic (apps/api/app/agents/publishing_agent.py).
+export async function failCampaignDb(campaignId: string, tenantId: string): Promise<void> {
+  await apiPost('/db/publishing/fail-campaign', { campaign_id: campaignId, tenant_id: tenantId })
+}
 export async function approveEventDb(id: string, tenantId: string, postTime: string): Promise<void> {
   await apiPost('/db/publishing/approve-event', { id, tenant_id: tenantId, post_time: postTime })
 }
@@ -215,6 +220,10 @@ export async function rejectEventDb(id: string, tenantId: string): Promise<void>
 }
 export async function publishEventDb(id: string, tenantId: string): Promise<void> {
   await apiPost('/db/publishing/publish-event', { id, tenant_id: tenantId })
+}
+// See failCampaignDb above — same idea, event/opportunity side.
+export async function failEventDb(id: string, tenantId: string): Promise<void> {
+  await apiPost('/db/publishing/fail-event', { id, tenant_id: tenantId })
 }
 export async function listPublishingDb(tenantId: string): Promise<DuckPublishingRow[]> {
   return apiGet<DuckPublishingRow[]>('/db/publishing', { tenant_id: tenantId })
@@ -369,4 +378,19 @@ export async function listAssets(
 
 export async function deleteAssetRow(assetId: string, tenantId: string): Promise<void> {
   await apiDelete(`/db/assets/${assetId}`, { tenant_id: tenantId })
+}
+
+// Real server-side trash (deleted_at column, migration 0052) — previously
+// "Trash" was client-memory-only React state, so a page reload silently
+// un-deleted everything without ever touching the server.
+export async function listTrashedAssets(tenantId: string): Promise<DuckAssetRow[]> {
+  return apiGet<DuckAssetRow[]>('/db/assets/trash', { tenant_id: tenantId })
+}
+
+export async function trashAssetRow(assetId: string, tenantId: string): Promise<void> {
+  await apiPost(`/db/assets/${assetId}/trash`, { tenant_id: tenantId })
+}
+
+export async function restoreAssetRow(assetId: string, tenantId: string): Promise<void> {
+  await apiPost(`/db/assets/${assetId}/restore`, { tenant_id: tenantId })
 }

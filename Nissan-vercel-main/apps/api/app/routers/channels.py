@@ -1,6 +1,7 @@
 """Channels API — list all social channel connections for a tenant."""
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends
 
+from app.auth import AuthContext, get_current_user
 from app.services import channel_store
 
 router = APIRouter()
@@ -31,13 +32,13 @@ def _account_fields(channel: str, row: dict) -> tuple[str | None, str | None]:
 
 
 @router.get("")
-async def list_channels(tenant_id: str = Query(...)):
+async def list_channels(auth: AuthContext = Depends(get_current_user)):
     """
-    Return connection status for every channel.
+    Return connection status for every channel, for the caller's own tenant.
     Connected channels come from the local store; the rest default to disconnected.
     Shape matches the frontend ChannelConnection type (incl. account_id/account_name).
     """
-    rows = {r["channel"]: r for r in await channel_store.list_for_tenant(tenant_id)}
+    rows = {r["channel"]: r for r in await channel_store.list_for_tenant(auth.tenant_id, token=auth.token)}
     result = []
     for channel in _ALL_CHANNELS:
         row = rows.get(channel)

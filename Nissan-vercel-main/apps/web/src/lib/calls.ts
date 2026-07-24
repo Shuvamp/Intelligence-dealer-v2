@@ -1,4 +1,5 @@
 import { createServerFn } from '@tanstack/react-start'
+import { agentFetch, agentFetchJson } from './agent-client'
 
 // Call Intelligence Agent (Phase 5) client surface. Reads/retries go through the
 // Python agent (apps/api, port 8000) — same as lib/whatsapp.ts. The upload itself
@@ -47,14 +48,10 @@ export interface LeadCall {
   sentiment: CallSentiment | null
 }
 
-function agentUrl(): string {
-  return (import.meta.env.VITE_AGENT_API_URL as string | undefined) ?? 'http://localhost:8000'
-}
-
 export const getLeadCalls = createServerFn({ method: 'GET' })
   .validator((d: { lead_id: string }) => d)
   .handler(async ({ data }): Promise<Array<LeadCall>> => {
-    const res = await fetch(`${agentUrl()}/leads/${data.lead_id}/calls`)
+    const res = await agentFetch(`/leads/${data.lead_id}/calls`)
     if (!res.ok) return []
     const json = (await res.json()) as { calls?: Array<LeadCall> }
     return json.calls ?? []
@@ -63,19 +60,30 @@ export const getLeadCalls = createServerFn({ method: 'GET' })
 export const analyzeCall = createServerFn({ method: 'POST' })
   .validator((d: { call_id: string }) => d)
   .handler(async ({ data }): Promise<{ call_id: string; status: string }> => {
-    const res = await fetch(`${agentUrl()}/calls/${data.call_id}/analyze`, { method: 'POST' })
-    if (!res.ok) throw new Error(`Analyze failed: ${res.status}`)
-    return res.json() as Promise<{ call_id: string; status: string }>
+    return agentFetchJson<{ call_id: string; status: string }>(`/calls/${data.call_id}/analyze`, {
+      method: 'POST',
+    })
   })
 
 // Direct browser → FastAPI multipart upload (CORS allows :3000). Returns the new
 // call_id; the caller then polls getLeadCalls until status is terminal.
-export async function uploadCallRecording(leadId: string, file: File): Promise<{ call_id: string; status: string }> {
+// accessToken comes from lib/agent-client.ts::getAgentAccessToken(), fetched
+// server-side once before the upload — FastAPI derives tenant_id from it and
+// verifies the lead belongs to that tenant.
+export async function uploadCallRecording(
+  accessToken: string,
+  leadId: string,
+  file: File,
+): Promise<{ call_id: string; status: string }> {
   const url = (import.meta.env.VITE_AGENT_API_URL as string | undefined) ?? 'http://localhost:8000'
   const form = new FormData()
   form.append('lead_id', leadId)
   form.append('audio_file', file)
-  const res = await fetch(`${url}/calls/upload`, { method: 'POST', body: form })
+  const res = await fetch(`${url}/calls/upload`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${accessToken}` },
+    body: form,
+  })
   if (!res.ok) {
     const err = (await res.json().catch(() => ({}))) as { detail?: string }
     throw new Error(err.detail ?? `Upload failed: ${res.status}`)

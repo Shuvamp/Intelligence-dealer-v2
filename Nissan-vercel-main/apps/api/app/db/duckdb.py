@@ -450,7 +450,10 @@ async def list_assets(
     vehicle: str | None = None,
     search: str | None = None,
 ) -> list[dict[str, Any]]:
-    params: list[tuple[str, str]] = [("tenant_id", f"eq.{tenant_id}"), ("order", "created_at.desc")]
+    """Active (non-trashed) assets only — see list_trashed_assets for the trash view."""
+    params: list[tuple[str, str]] = [
+        ("tenant_id", f"eq.{tenant_id}"), ("deleted_at", "is.null"), ("order", "created_at.desc"),
+    ]
     if asset_type:
         params.append(("asset_type", f"eq.{asset_type}"))
     if vehicle:
@@ -458,6 +461,24 @@ async def list_assets(
     if search:
         params.append(("name", f"ilike.*{search}*"))
     return await _get("/rest/v1/marketing_assets", params)
+
+
+async def list_trashed_assets(tenant_id: str) -> list[dict[str, Any]]:
+    params = [
+        ("tenant_id", f"eq.{tenant_id}"), ("deleted_at", "not.is.null"),
+        ("order", "deleted_at.desc"),
+    ]
+    return await _get("/rest/v1/marketing_assets", params)
+
+
+async def soft_delete_asset(asset_id: str, tenant_id: str) -> None:
+    params = [("id", f"eq.{asset_id}"), ("tenant_id", f"eq.{tenant_id}")]
+    await _patch("/rest/v1/marketing_assets", params, {"deleted_at": _sync_now()})
+
+
+async def restore_asset(asset_id: str, tenant_id: str) -> None:
+    params = [("id", f"eq.{asset_id}"), ("tenant_id", f"eq.{tenant_id}")]
+    await _patch("/rest/v1/marketing_assets", params, {"deleted_at": None})
 
 
 async def delete_asset(asset_id: str, tenant_id: str) -> None:

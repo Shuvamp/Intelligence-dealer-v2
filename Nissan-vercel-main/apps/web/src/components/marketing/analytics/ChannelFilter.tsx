@@ -1,15 +1,18 @@
 import { Globe } from 'lucide-react'
 import type { ChannelConnection } from '#/lib/types'
+import { CHANNEL_META } from '#/lib/channels'
 
-// Canonical channel order + display meta.
-export const CHANNELS: Array<{ key: string; label: string; color: string }> = [
-  { key: 'linkedin', label: 'LinkedIn', color: '#0A66C2' },
-  { key: 'facebook', label: 'Facebook', color: '#1877F2' },
-  { key: 'instagram', label: 'Instagram', color: '#E1306C' },
-  { key: 'youtube', label: 'YouTube', color: '#FF0000' },
-  { key: 'google_business', label: 'Google Business', color: '#34A853' },
-  { key: 'whatsapp', label: 'WhatsApp', color: '#25D366' },
-]
+// Canonical channel order + display meta — label/color sourced from the
+// shared CHANNEL_META (#/lib/channels) so this can't drift from the other
+// 5 places that render channel chips/cards. Order + the 6-channel subset
+// (analytics-capable channels only, no telegram/threads/x) is this
+// component's own concern.
+export const CHANNELS: Array<{ key: string; label: string; color: string }> =
+  (['linkedin', 'facebook', 'instagram', 'youtube', 'google_business', 'whatsapp'] as const).map((key) => ({
+    key,
+    label: CHANNEL_META[key].label,
+    color: CHANNEL_META[key].color,
+  }))
 
 // Channel tabs. Only connected channels appear (empty channels are hidden);
 // "All Channels" is always present and is the default.

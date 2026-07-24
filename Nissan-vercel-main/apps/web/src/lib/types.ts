@@ -193,7 +193,7 @@ export interface LeadBoard {
 
 // ---- Phase 2 detail-view sections: Messages / Tasks / Documents ----
 // Call History has no table of its own — it's lead_events filtered to type
-// === 'call' (see CallHistory in CustomerLeadStatus.tsx / leads.$leadId.tsx).
+// === 'call' (see CallHistory in components/leads/DetailSections.tsx).
 
 export type LeadMessageChannel = 'whatsapp' | 'sms' | 'email' | 'call_note'
 export type LeadMessageDirection = 'inbound' | 'outbound'
@@ -573,6 +573,7 @@ export interface MediaAsset {
   file_size?: number | null
   metadata?: string | null
   created_at: string
+  deleted_at?: string | null   // soft-delete marker for Media Library trash (migration 0052)
 }
 
 export interface SelectedAsset {

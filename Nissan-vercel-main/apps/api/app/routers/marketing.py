@@ -1,4 +1,4 @@
-from fastapi import APIRouter, HTTPException, UploadFile, File, Form
+from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile, File, Form
 from pydantic import BaseModel
 from typing import Optional
 from pathlib import Path
@@ -9,6 +9,8 @@ import re
 import uuid
 import httpx
 
+from app.auth import AuthContext, get_current_user
+from app.rate_limit import limiter
 from app import storage
 from app.config import CALENDARIFIC_API_KEY, SUPABASE_POSTERS_BUCKET, SUPABASE_VIDEOS_BUCKET
 from app.poster_prompt import build_poster_prompt
@@ -146,7 +148,8 @@ class SuggestHashtagsResponse(BaseModel):
 # ── Content Generation (Agent 3) ─────────────────────────────────────────────
 
 @router.post("/content/generate", response_model=ContentResponse)
-def generate_content(req: ContentRequest):
+@limiter.limit("15/minute")
+def generate_content(request: Request, req: ContentRequest, auth: AuthContext = Depends(get_current_user)):
     result = content_agent.invoke({
         "vehicle": req.vehicle,
         "channel": req.channel,
@@ -194,7 +197,8 @@ class BatchContentResponse(BaseModel):
 
 
 @router.post("/content/batch", response_model=BatchContentResponse)
-def content_batch(req: BatchContentRequest):
+@limiter.limit("10/minute")
+def content_batch(request: Request, req: BatchContentRequest, auth: AuthContext = Depends(get_current_user)):
     results = generate_batch(
         {
             "campaign_name": req.campaign_name,
@@ -220,7 +224,7 @@ class SuggestFieldResponse(BaseModel):
 
 
 @router.post("/content/suggest-field", response_model=SuggestFieldResponse)
-def content_suggest_field(req: SuggestFieldRequest):
+def content_suggest_field(req: SuggestFieldRequest, auth: AuthContext = Depends(get_current_user)):
     value = suggest_field(req.field, {
         "vehicle": req.vehicle,
         "theme": req.theme,
@@ -234,7 +238,8 @@ def content_suggest_field(req: SuggestFieldRequest):
 # ── Campaign Planning (Agent 1) ───────────────────────────────────────────────
 
 @router.post("/campaigns/plan", response_model=CampaignPlanResponse)
-def plan_campaign(req: CampaignPlanRequest):
+@limiter.limit("15/minute")
+def plan_campaign(request: Request, req: CampaignPlanRequest, auth: AuthContext = Depends(get_current_user)):
     result = campaign_planning_agent.invoke({
         "campaign_name": req.campaign_name,
         "campaign_type": req.campaign_type,
@@ -267,22 +272,22 @@ def plan_campaign(req: CampaignPlanRequest):
 # ── /agents/* endpoints ───────────────────────────────────────────────────────
 
 @router.post("/agents/campaign-planner", response_model=CampaignPlanResponse)
-def agents_campaign_planner(req: CampaignPlanRequest):
-    return plan_campaign(req)
+def agents_campaign_planner(request: Request, req: CampaignPlanRequest, auth: AuthContext = Depends(get_current_user)):
+    return plan_campaign(request, req, auth)
 
 
 @router.post("/agents/content-studio", response_model=ContentResponse)
-def agents_content_studio(req: ContentRequest):
-    return generate_content(req)
+def agents_content_studio(request: Request, req: ContentRequest, auth: AuthContext = Depends(get_current_user)):
+    return generate_content(request, req, auth)
 
 
 @router.post("/agents/compliance", response_model=ComplianceResponse)
-def agents_compliance(req: ComplianceRequest):
-    return check_compliance(req)
+def agents_compliance(req: ComplianceRequest, auth: AuthContext = Depends(get_current_user)):
+    return check_compliance(req, auth)
 
 
 @router.post("/agents/publish", response_model=PublishResponse)
-def agents_publish(req: PublishRequest):
+def agents_publish(req: PublishRequest, auth: AuthContext = Depends(get_current_user)):
     result = publishing_agent.invoke({
         "post_id": req.post_id,
         "campaign_id": req.campaign_id,
@@ -304,7 +309,7 @@ def agents_publish(req: PublishRequest):
 # ── Brand Compliance (Agent 5) ────────────────────────────────────────────────
 
 @router.post("/compliance/check", response_model=ComplianceResponse)
-def check_compliance(req: ComplianceRequest):
+def check_compliance(req: ComplianceRequest, auth: AuthContext = Depends(get_current_user)):
     result = compliance_agent.invoke({
         "caption": req.caption,
         "hashtags": req.hashtags,
@@ -322,7 +327,7 @@ def check_compliance(req: ComplianceRequest):
 # ── Poster Generation (Agent 4) ──────────────────────────────────────────────
 
 @router.post("/poster/generate", response_model=PosterResponse)
-def generate_poster(req: PosterRequest):
+def generate_poster(req: PosterRequest, auth: AuthContext = Depends(get_current_user)):
     """Craft a poster prompt + headline via Gemini. Image generation is disabled —
     no working image provider is available with the current credentials, so
     poster_image_url is always None (Content Studio renders text only)."""
@@ -437,7 +442,8 @@ def _find_existing_poster(req: "BannerRequest") -> "str | None":
 
 
 @router.post("/poster/banner", response_model=BannerResponse)
-def poster_banner(req: BannerRequest):
+@limiter.limit("5/minute")
+def poster_banner(request: Request, req: BannerRequest, auth: AuthContext = Depends(get_current_user)):
     # For create mode: return existing file if already on disk (avoids Gemini re-call
     # when the DB write failed or the user re-opens the campaign).
     # force_regenerate=True bypasses this cache entirely and deletes the old file.
@@ -481,10 +487,11 @@ def poster_banner(req: BannerRequest):
 
 
 @router.post("/poster/regenerate", response_model=BannerResponse)
-def poster_regenerate(req: BannerRequest):
+@limiter.limit("5/minute")
+def poster_regenerate(request: Request, req: BannerRequest, auth: AuthContext = Depends(get_current_user)):
     """Force-regenerate a poster, ignoring any cached file in Storage."""
     req.force_regenerate = True
-    return poster_banner(req)
+    return poster_banner(request, req, auth)
 
 
 # ── Content Studio video attachment (YouTube publish needs a real video file,
@@ -496,10 +503,11 @@ class VideoUploadResponse(BaseModel):
 
 
 @router.post("/video/upload", response_model=VideoUploadResponse)
-async def video_upload(tenant_id: str = Form(...), video: UploadFile = File(...)):
+async def video_upload(video: UploadFile = File(...), auth: AuthContext = Depends(get_current_user)):
     """Upload a Content Studio video attachment to Supabase Storage and return
     its public URL. Mirrors _save_poster's role for images — the returned URL
     is what gets persisted as campaign_days.video_url / opportunities.video_url."""
+    tenant_id = auth.tenant_id
     ext = Path(video.filename or "").suffix.lower()
     if ext not in _ALLOWED_VIDEO_EXT:
         raise HTTPException(status_code=400, detail=f"Unsupported video format '{ext}'. Allowed: {sorted(_ALLOWED_VIDEO_EXT)}")
@@ -539,6 +547,7 @@ async def poster_upload(
     day_date: Optional[str] = Form(None),
     theme: str = Form(""),
     title: str = Form(""),
+    auth: AuthContext = Depends(get_current_user),
 ):
     """Save a user-uploaded poster under the same structured /posters folder as
     generated posters (served by main.py, publicly reachable via tunnel) so it
@@ -572,7 +581,8 @@ async def poster_upload(
 # ── Marketing Copilot (Agent 8) ───────────────────────────────────────────────
 
 @router.post("/copilot/ask", response_model=CopilotResponse)
-def copilot_ask(req: CopilotRequest):
+@limiter.limit("15/minute")
+def copilot_ask(request: Request, req: CopilotRequest, auth: AuthContext = Depends(get_current_user)):
     result = copilot_agent.invoke({
         "question": req.question,
         "campaign_context": req.campaign_context,
@@ -692,7 +702,7 @@ async def _fetch_calendarific(month: int, year: int) -> list[dict]:
 
 
 @router.get("/calendar/month-plan")
-async def month_plan(month: int, year: int):
+async def month_plan(month: int, year: int, auth: AuthContext = Depends(get_current_user)):
     from app.calendar_data import fallback_opportunities
 
     # Source priority: Google iCal (free, exact festivals) → Calendarific → none.
@@ -722,7 +732,7 @@ async def month_plan(month: int, year: int):
 # ── Campaign wizard AI-suggest (NVIDIA NIM) ──────────────────────────────────
 
 @router.post("/campaign/suggest-description", response_model=SuggestDescriptionResponse)
-def suggest_campaign_description(req: SuggestDescriptionRequest):
+def suggest_campaign_description(req: SuggestDescriptionRequest, auth: AuthContext = Depends(get_current_user)):
     if not has_llm():
         return SuggestDescriptionResponse(description=None)
     data = llm_json(
@@ -740,7 +750,7 @@ def suggest_campaign_description(req: SuggestDescriptionRequest):
 
 
 @router.post("/campaign/suggest-hashtags", response_model=SuggestHashtagsResponse)
-def suggest_campaign_hashtags(req: SuggestHashtagsRequest):
+def suggest_campaign_hashtags(req: SuggestHashtagsRequest, auth: AuthContext = Depends(get_current_user)):
     if not has_llm():
         return SuggestHashtagsResponse(hashtags=[])
     city = req.region.split()[0] if req.region else "Chennai"
@@ -775,7 +785,7 @@ def _map_kind(types: list[str]) -> str:
 # ── Recommended Campaigns (Agent 2 — rule-based) ─────────────────────────────
 
 @router.get("/campaigns/recommended")
-def recommended_campaigns():
+def recommended_campaigns(auth: AuthContext = Depends(get_current_user)):
     return [
         {"title": "Push the Magnite this month", "rationale": "Magnite drives ~42% of your leads — double down with a dedicated SUV-compact campaign.", "priority": "high", "vehicle": "Magnite"},
         {"title": "Promote the SUV segment", "rationale": "Rising SUV demand in your region; bundle X-Trail + Magnite with festive finance.", "priority": "high", "vehicle": "X-Trail"},

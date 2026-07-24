@@ -1,5 +1,6 @@
 import { createServerFn } from '@tanstack/react-start'
 import { getSupabaseServerClient } from './supabase.server'
+import { agentFetch, agentFetchJson } from './agent-client'
 import type {
   CampaignObjective,
   CampaignPlanInput,
@@ -54,7 +55,7 @@ async function fetchBatchContent(
 ): Promise<Array<BatchItemOut>> {
   if (items.length === 0) return []
   try {
-    const res = await fetch(`${FASTAPI_URL}/marketing/content/batch`, {
+    const res = await agentFetch('/marketing/content/batch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ channels: DEFAULT_CHANNELS, ...brief, items }),
@@ -454,16 +455,12 @@ export const getLinkedInInsights = createServerFn({ method: 'GET' })
       topPosts: [], posts: [],
     }
     try {
-      const supabase = getSupabaseServerClient()
-      const { tenantId } = await authCtx(supabase)
-      if (!tenantId) return empty
       const { start, end } = resolveAnalyticsRange(data)
       const qs = new URLSearchParams({
-        tenant_id: tenantId,
         date_from: start.toISOString(),
         date_to: end.toISOString(),
       })
-      const res = await fetch(`${FASTAPI_URL}/api/linkedin/insights?${qs.toString()}`)
+      const res = await agentFetch(`/api/linkedin/insights?${qs.toString()}`)
       if (!res.ok) return empty
       return (await res.json()) as LinkedInInsights
     } catch (e) {
@@ -520,16 +517,12 @@ export const getInstagramInsights = createServerFn({ method: 'GET' })
       topPosts: [], posts: [],
     }
     try {
-      const supabase = getSupabaseServerClient()
-      const { tenantId } = await authCtx(supabase)
-      if (!tenantId) return empty
       const { start, end } = resolveAnalyticsRange(data)
       const qs = new URLSearchParams({
-        tenant_id: tenantId,
         date_from: start.toISOString(),
         date_to: end.toISOString(),
       })
-      const res = await fetch(`${FASTAPI_URL}/api/instagram/insights?${qs.toString()}`)
+      const res = await agentFetch(`/api/instagram/insights?${qs.toString()}`)
       if (!res.ok) return empty
       return (await res.json()) as InstagramInsights
     } catch (e) {
@@ -541,9 +534,7 @@ export const getInstagramInsights = createServerFn({ method: 'GET' })
 export const getLinkedInOrganizations = createServerFn({ method: 'GET' }).handler(
   async (): Promise<{ status: string; organizations: Array<LinkedInOrganization> }> => {
     try {
-      const supabase = getSupabaseServerClient()
-      const { tenantId } = await authCtx(supabase)
-      const res = await fetch(`${FASTAPI_URL}/api/linkedin/organizations?tenant_id=${tenantId}`)
+      const res = await agentFetch('/api/linkedin/organizations')
       if (!res.ok) return { status: 'error', organizations: [] }
       return await res.json()
     } catch (e) {
@@ -556,12 +547,10 @@ export const getLinkedInOrganizations = createServerFn({ method: 'GET' }).handle
 export const selectLinkedInOrganization = createServerFn({ method: 'POST' })
   .validator((d: { orgUrn: string; orgName?: string }) => d)
   .handler(async ({ data }): Promise<{ status: string }> => {
-    const supabase = getSupabaseServerClient()
-    const { tenantId } = await authCtx(supabase)
-    const res = await fetch(`${FASTAPI_URL}/api/linkedin/organizations/select`, {
+    const res = await agentFetch('/api/linkedin/organizations/select', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ tenant_id: tenantId, org_urn: data.orgUrn, org_name: data.orgName }),
+      body: JSON.stringify({ org_urn: data.orgUrn, org_name: data.orgName }),
     })
     if (!res.ok) throw new Error(`Failed to select organization: ${res.statusText}`)
     return res.json()
@@ -569,12 +558,9 @@ export const selectLinkedInOrganization = createServerFn({ method: 'POST' })
 
 export const refreshLinkedInAnalytics = createServerFn({ method: 'POST' }).handler(
   async (): Promise<{ status: string }> => {
-    const supabase = getSupabaseServerClient()
-    const { tenantId } = await authCtx(supabase)
-    const res = await fetch(`${FASTAPI_URL}/api/linkedin/analytics/refresh`, {
+    const res = await agentFetch('/api/linkedin/analytics/refresh', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ tenant_id: tenantId }),
     })
     if (!res.ok) throw new Error(`Refresh failed: ${res.statusText}`)
     return res.json()
@@ -781,7 +767,7 @@ export const generateContent = createServerFn({ method: 'POST' })
     const theme = data.theme ?? 'New Arrival'
     let ai: { headline?: string; subheadline?: string; caption?: string; hashtags?: string[]; cta?: string } | null = null
     try {
-      const res = await fetch(`${FASTAPI_URL}/marketing/content/generate`, {
+      const res = await agentFetch('/marketing/content/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ vehicle: data.vehicle, channel: data.channel, theme, offer: data.offer ?? null, objective: data.objective ?? null }),
@@ -833,6 +819,7 @@ async function queryAssets(
     .from('marketing_assets')
     .select('*')
     .eq('tenant_id', tenantId)
+    .is('deleted_at', null)
     .order('created_at', { ascending: false })
   if (filters.asset_type) query = query.eq('asset_type', filters.asset_type)
   if (filters.vehicle) query = query.eq('vehicle', filters.vehicle)
@@ -916,6 +903,52 @@ export const deleteAsset = createServerFn({ method: 'POST' })
     return { ok: true }
   })
 
+// Real server-side trash (deleted_at column, migration 0052). Previously
+// "Trash" in marketing.media-library.tsx was pure React state — a page
+// reload silently un-deleted everything since the server was never touched.
+export const getTrashedAssets = createServerFn({ method: 'GET' }).handler(
+  async (): Promise<Array<MediaAsset>> => {
+    const supabase = getSupabaseServerClient()
+    const { tenantId } = await authCtx(supabase)
+    const { data, error } = await supabase
+      .from('marketing_assets')
+      .select('*')
+      .eq('tenant_id', tenantId)
+      .not('deleted_at', 'is', null)
+      .order('deleted_at', { ascending: false })
+    if (error) throw new Error(`Failed to list trashed assets: ${error.message}`)
+    return (data ?? []) as Array<MediaAsset>
+  },
+)
+
+export const softDeleteAsset = createServerFn({ method: 'POST' })
+  .validator((d: { assetId: string }) => d)
+  .handler(async ({ data }): Promise<{ ok: true }> => {
+    const supabase = getSupabaseServerClient()
+    const { tenantId } = await authCtx(supabase)
+    const { error } = await supabase
+      .from('marketing_assets')
+      .update({ deleted_at: new Date().toISOString() })
+      .eq('id', data.assetId)
+      .eq('tenant_id', tenantId)
+    if (error) throw new Error(`Failed to trash asset: ${error.message}`)
+    return { ok: true }
+  })
+
+export const restoreAsset = createServerFn({ method: 'POST' })
+  .validator((d: { assetId: string }) => d)
+  .handler(async ({ data }): Promise<{ ok: true }> => {
+    const supabase = getSupabaseServerClient()
+    const { tenantId } = await authCtx(supabase)
+    const { error } = await supabase
+      .from('marketing_assets')
+      .update({ deleted_at: null })
+      .eq('id', data.assetId)
+      .eq('tenant_id', tenantId)
+    if (error) throw new Error(`Failed to restore asset: ${error.message}`)
+    return { ok: true }
+  })
+
 export const getAssets = createServerFn({ method: 'GET' })
   .validator((d: { vehicle?: string; asset_type?: string } | undefined) => d ?? {})
   .handler(async ({ data }): Promise<Array<MediaAsset>> => {
@@ -946,12 +979,9 @@ const MOCK_CHANNEL_STATUS: Array<ChannelConnection> = [
 export const getChannelStatus = createServerFn({ method: 'GET' }).handler(
   async (): Promise<Array<ChannelConnection>> => {
     try {
-      const supabase = getSupabaseServerClient()
-      const { tenantId } = await authCtx(supabase)
-
       // Connections are persisted by the FastAPI backend in a local store
       // (no cloud Supabase needed for the connected-channels feature).
-      const response = await fetch(`${FASTAPI_URL}/api/channels?tenant_id=${tenantId}`)
+      const response = await agentFetch('/api/channels')
       if (!response.ok) {
         console.error('[getChannelStatus] backend error:', response.statusText)
         return MOCK_CHANNEL_STATUS
@@ -969,12 +999,12 @@ export const getChannelStatus = createServerFn({ method: 'GET' }).handler(
 
 export const getInstagramConnectUrl = createServerFn({ method: 'GET' }).handler(
   async (): Promise<string> => {
-    const supabase = getSupabaseServerClient()
-    const { tenantId } = await authCtx(supabase)
-    // Uses the /auth/instagram/login flow which returns full JSON payload
-    // (facebook_user_id, page_id, instagram_business_account_id, access_token)
-    // and stores it in localStorage via the callback HTML page.
-    return `${FASTAPI_URL}/auth/instagram/login?tenant_id=${tenantId}`
+    // /auth/instagram/login requires a real Bearer token and derives tenant_id
+    // from it server-side — fetch the Meta consent URL here (authenticated
+    // server-to-server), then hand that URL back for the browser's own
+    // top-level navigation (window.location.href), which can't carry headers.
+    const { oauth_url } = await agentFetchJson<{ oauth_url: string }>('/auth/instagram/login')
+    return oauth_url
   },
 )
 
@@ -983,19 +1013,13 @@ export const getInstagramConnectUrl = createServerFn({ method: 'GET' }).handler(
  */
 export const disconnectInstagram = createServerFn({ method: 'POST' })
   .validator((d: { channel_id: string }) => d)
-  .handler(async ({ data }): Promise<{ status: string; message: string }> => {
+  .handler(async ({ data: _data }): Promise<{ status: string; message: string }> => {
     try {
-      const supabase = getSupabaseServerClient()
-      const { tenantId } = await authCtx(supabase)
-
-      // Call FastAPI endpoint to disconnect
-      const response = await fetch(`${FASTAPI_URL}/api/instagram/disconnect`, {
+      // Call FastAPI endpoint to disconnect (Instagram is the only channel
+      // right now — channel_id kept in the validator for API-shape compat)
+      const response = await agentFetch('/api/instagram/disconnect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          tenant_id: tenantId,
-          channel_id: data.channel_id,
-        }),
       })
 
       if (!response.ok) {
@@ -1014,18 +1038,13 @@ export const disconnectInstagram = createServerFn({ method: 'POST' })
 export const syncChannelConnection = createServerFn({ method: 'POST' })
   .validator((d: { channel: string }) => d)
   .handler(async ({ data }): Promise<{ status: string; last_sync: string }> => {
-    const supabase = getSupabaseServerClient()
-    const { tenantId } = await authCtx(supabase)
     // YouTube has no separate /sync endpoint — the caller (channels.tsx) uses
     // getYouTubeStatus() directly for that channel instead of this function,
     // since Google tokens don't need a manual resync trigger the way LinkedIn's does.
-    const endpoint = data.channel === 'linkedin'
-      ? `${FASTAPI_URL}/api/linkedin/sync`
-      : `${FASTAPI_URL}/api/instagram/sync`
-    const response = await fetch(endpoint, {
+    const endpoint = data.channel === 'linkedin' ? '/api/linkedin/sync' : '/api/instagram/sync'
+    const response = await agentFetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ tenant_id: tenantId }),
     })
     if (!response.ok) {
       const body = await response.json().catch(() => ({})) as Record<string, string>
@@ -1036,9 +1055,8 @@ export const syncChannelConnection = createServerFn({ method: 'POST' })
 
 export const getLinkedInConnectUrl = createServerFn({ method: 'GET' }).handler(
   async (): Promise<string> => {
-    const supabase = getSupabaseServerClient()
-    const { tenantId } = await authCtx(supabase)
-    return `${FASTAPI_URL}/auth/linkedin/login?tenant_id=${tenantId}`
+    const { oauth_url } = await agentFetchJson<{ oauth_url: string }>('/auth/linkedin/login')
+    return oauth_url
   },
 )
 
@@ -1049,9 +1067,7 @@ export const getLinkedInConnectUrl = createServerFn({ method: 'GET' }).handler(
 export const getLinkedInProfile = createServerFn({ method: 'GET' }).handler(
   async (): Promise<LinkedInProfileResult> => {
     try {
-      const supabase = getSupabaseServerClient()
-      const { tenantId } = await authCtx(supabase)
-      const response = await fetch(`${FASTAPI_URL}/api/linkedin/profile?tenant_id=${tenantId}`)
+      const response = await agentFetch('/api/linkedin/profile')
       if (!response.ok) {
         return { state: 'error', profile: null }
       }
@@ -1066,12 +1082,9 @@ export const getLinkedInProfile = createServerFn({ method: 'GET' }).handler(
 export const disconnectLinkedIn = createServerFn({ method: 'POST' }).handler(
   async (): Promise<{ status: string; message: string }> => {
     try {
-      const supabase = getSupabaseServerClient()
-      const { tenantId } = await authCtx(supabase)
-      const response = await fetch(`${FASTAPI_URL}/api/linkedin/disconnect`, {
+      const response = await agentFetch('/api/linkedin/disconnect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ tenant_id: tenantId }),
       })
       if (!response.ok) {
         throw new Error(`Disconnect failed: ${response.statusText}`)
@@ -1087,9 +1100,8 @@ export const disconnectLinkedIn = createServerFn({ method: 'POST' }).handler(
 
 export const getYouTubeConnectUrl = createServerFn({ method: 'GET' }).handler(
   async (): Promise<string> => {
-    const supabase = getSupabaseServerClient()
-    const { tenantId } = await authCtx(supabase)
-    return `${FASTAPI_URL}/api/youtube/connect?tenant_id=${tenantId}`
+    const { oauth_url } = await agentFetchJson<{ oauth_url: string }>('/api/youtube/connect')
+    return oauth_url
   },
 )
 
@@ -1097,9 +1109,7 @@ export const getYouTubeStatus = createServerFn({ method: 'GET' }).handler(
   async (): Promise<YouTubeStatus> => {
     const empty: YouTubeStatus = { connected: false, handle: null, last_sync: null, channel_id: null, channel_name: null }
     try {
-      const supabase = getSupabaseServerClient()
-      const { tenantId } = await authCtx(supabase)
-      const response = await fetch(`${FASTAPI_URL}/api/youtube/status?tenant_id=${tenantId}`)
+      const response = await agentFetch('/api/youtube/status')
       if (!response.ok) return empty
       return (await response.json()) as YouTubeStatus
     } catch (e) {
@@ -1112,12 +1122,9 @@ export const getYouTubeStatus = createServerFn({ method: 'GET' }).handler(
 export const disconnectYouTube = createServerFn({ method: 'POST' }).handler(
   async (): Promise<{ status: string; message: string }> => {
     try {
-      const supabase = getSupabaseServerClient()
-      const { tenantId } = await authCtx(supabase)
-      const response = await fetch(`${FASTAPI_URL}/api/youtube/disconnect`, {
+      const response = await agentFetch('/api/youtube/disconnect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ tenant_id: tenantId }),
       })
       if (!response.ok) {
         throw new Error(`Disconnect failed: ${response.statusText}`)
@@ -1131,21 +1138,17 @@ export const disconnectYouTube = createServerFn({ method: 'POST' }).handler(
 
 export const getFacebookConnectUrl = createServerFn({ method: 'GET' }).handler(
   async (): Promise<string> => {
-    const supabase = getSupabaseServerClient()
-    const { tenantId } = await authCtx(supabase)
-    return `${FASTAPI_URL}/api/facebook/connect?tenant_id=${tenantId}`
+    const { oauth_url } = await agentFetchJson<{ oauth_url: string }>('/api/facebook/connect')
+    return oauth_url
   },
 )
 
 export const disconnectFacebook = createServerFn({ method: 'POST' }).handler(
   async (): Promise<{ status: string; message: string }> => {
     try {
-      const supabase = getSupabaseServerClient()
-      const { tenantId } = await authCtx(supabase)
-      const response = await fetch(`${FASTAPI_URL}/api/facebook/disconnect`, {
+      const response = await agentFetch('/api/facebook/disconnect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ tenant_id: tenantId }),
       })
       if (!response.ok) {
         throw new Error(`Disconnect failed: ${response.statusText}`)
@@ -1162,12 +1165,10 @@ export const disconnectFacebook = createServerFn({ method: 'POST' }).handler(
 export const connectWhatsApp = createServerFn({ method: 'POST' })
   .validator((d: { phone_number_id: string; access_token: string; display_name?: string }) => d)
   .handler(async ({ data }): Promise<{ status: string; handle: string | null; verified_name: string | null }> => {
-    const supabase = getSupabaseServerClient()
-    const { tenantId } = await authCtx(supabase)
-    const response = await fetch(`${FASTAPI_URL}/api/whatsapp-channel/connect`, {
+    const response = await agentFetch('/api/whatsapp-channel/connect', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ tenant_id: tenantId, ...data }),
+      body: JSON.stringify(data),
     })
     if (!response.ok) {
       const err = await response.json().catch(() => ({}))
@@ -1179,12 +1180,9 @@ export const connectWhatsApp = createServerFn({ method: 'POST' })
 export const disconnectWhatsApp = createServerFn({ method: 'POST' }).handler(
   async (): Promise<{ status: string; message: string }> => {
     try {
-      const supabase = getSupabaseServerClient()
-      const { tenantId } = await authCtx(supabase)
-      const response = await fetch(`${FASTAPI_URL}/api/whatsapp-channel/disconnect`, {
+      const response = await agentFetch('/api/whatsapp-channel/disconnect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ tenant_id: tenantId }),
       })
       if (!response.ok) {
         throw new Error(`Disconnect failed: ${response.statusText}`)
@@ -1212,18 +1210,21 @@ export const getCurrentTenantId = createServerFn({ method: 'GET' }).handler(
 // Direct browser → FastAPI multipart upload (CORS allows :3000, same pattern as
 // uploadCallRecording). Returns the published video's id + URL.
 export async function publishYouTubeVideo(
-  tenantId: string,
+  accessToken: string,
   file: File,
   fields: { title: string; description?: string; tags?: string; privacy_status?: string },
 ): Promise<{ status: string; video_id?: string; video_url?: string; error?: string }> {
   const form = new FormData()
-  form.append('tenant_id', tenantId)
   form.append('title', fields.title)
   form.append('description', fields.description ?? '')
   form.append('tags', fields.tags ?? '')
   form.append('privacy_status', fields.privacy_status ?? 'private')
   form.append('video', file)
-  const res = await fetch(`${FASTAPI_URL}/api/youtube/publish`, { method: 'POST', body: form })
+  const res = await fetch(`${FASTAPI_URL}/api/youtube/publish`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${accessToken}` },
+    body: form,
+  })
   if (!res.ok) {
     const err = (await res.json().catch(() => ({}))) as { detail?: string }
     throw new Error(err.detail ?? `Publish failed: ${res.status}`)
@@ -1252,7 +1253,7 @@ export const publishGroupToConnected = createServerFn({ method: 'POST' })
     const supabase = getSupabaseServerClient()
     const { tenantId } = await authCtx(supabase)
 
-    const { listPublishingDb, publishCampaignDb, publishEventDb } = await import('./analytics.duckdb')
+    const { listPublishingDb, publishCampaignDb, publishEventDb, failCampaignDb, failEventDb } = await import('./analytics.duckdb')
     const all = await listPublishingDb(tenantId)
     const posts = all.filter((r) => r.kind === data.kind && r.group_id === data.group_id)
 
@@ -1267,7 +1268,6 @@ export const publishGroupToConnected = createServerFn({ method: 'POST' })
     for (const p of posts) {
       const poster = p.poster_url ?? null
       const body: Record<string, unknown> = {
-        tenant_id: tenantId,
         caption: [p.caption, (p.hashtags ?? []).join(' ')].filter(Boolean).join('\n\n'),
         title: p.headline ?? p.theme ?? '',
         description: p.subheadline ?? '',
@@ -1282,7 +1282,7 @@ export const publishGroupToConnected = createServerFn({ method: 'POST' })
       if (p.video_url) body['video_url'] = p.video_url
 
       try {
-        const res = await fetch(`${FASTAPI_URL}/api/publish`, {
+        const res = await agentFetch('/api/publish', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
@@ -1303,10 +1303,19 @@ export const publishGroupToConnected = createServerFn({ method: 'POST' })
       }
     }
 
-    // Move the group into the Published column regardless of per-channel outcome
-    // (preserves the existing publishCampaign/publishEvent queue behaviour).
-    if (data.kind === 'campaign') await publishCampaignDb(data.group_id, tenantId)
-    else await publishEventDb(data.group_id, tenantId)
+    // Only mark Published if at least one channel actually succeeded — mirrors
+    // the scheduled auto-publisher's own logic (publishing_agent.py's
+    // _update_status node). An empty group (nothing to publish) trivially
+    // "succeeds", same as the Python side. Previously this unconditionally
+    // marked Published even when every channel failed.
+    const succeeded = posts.length === 0 || Object.values(perChannel).some((v) => v.success > 0)
+    if (data.kind === 'campaign') {
+      if (succeeded) await publishCampaignDb(data.group_id, tenantId)
+      else await failCampaignDb(data.group_id, tenantId)
+    } else {
+      if (succeeded) await publishEventDb(data.group_id, tenantId)
+      else await failEventDb(data.group_id, tenantId)
+    }
 
     return { perChannel, postCount: posts.length }
   })
@@ -1328,7 +1337,7 @@ const GOAL_TO_OBJECTIVE: Record<string, CampaignObjective> = {
 export const generateCampaignPlan = createServerFn({ method: 'POST' })
   .validator((d: CampaignPlanInput) => d)
   .handler(async ({ data }): Promise<CampaignPlanResult> => {
-    const res = await fetch(`${FASTAPI_URL}/marketing/campaigns/plan`, {
+    const res = await agentFetch('/marketing/campaigns/plan', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1481,7 +1490,7 @@ export const getMonthEvents = createServerFn({ method: 'GET' })
       // 1. Live calendar opportunities (Calendarific via FastAPI)
       let live: Array<MonthOpportunity> = []
       try {
-        const res = await fetch(`${FASTAPI_URL}/marketing/calendar/month-plan?month=${month}&year=${year}`)
+        const res = await agentFetch(`/marketing/calendar/month-plan?month=${month}&year=${year}`)
         if (res.ok) {
           const json = (await res.json()) as { opportunities: Array<MonthOpportunity> }
           live = json.opportunities ?? []
@@ -1597,13 +1606,16 @@ export const saveEventContent = createServerFn({ method: 'POST' })
 // Returns an absolute Supabase Storage URL, ready to persist as video_url via
 // saveContentVideoUrl.
 export async function uploadContentVideo(
-  tenantId: string,
+  accessToken: string,
   file: File,
 ): Promise<{ video_url: string }> {
   const form = new FormData()
-  form.append('tenant_id', tenantId)
   form.append('video', file)
-  const res = await fetch(`${FASTAPI_URL}/marketing/video/upload`, { method: 'POST', body: form })
+  const res = await fetch(`${FASTAPI_URL}/marketing/video/upload`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${accessToken}` },
+    body: form,
+  })
   if (!res.ok) {
     const err = (await res.json().catch(() => ({}))) as { detail?: string }
     throw new Error(err.detail ?? `Video upload failed: ${res.status}`)
@@ -1638,6 +1650,7 @@ export const saveContentVideoUrl = createServerFn({ method: 'POST' })
 // tunnel, like generated posters) so Instagram can fetch it. Mirrors
 // uploadContentVideo; returns the served path, persisted via saveContentPosterUrl.
 export async function uploadContentPoster(
+  accessToken: string,
   file: File,
   routing: {
     kind: 'day' | 'event'
@@ -1654,7 +1667,11 @@ export async function uploadContentPoster(
   if (routing.day_date) form.append('day_date', routing.day_date)
   if (routing.theme) form.append('theme', routing.theme)
   if (routing.title) form.append('title', routing.title)
-  const res = await fetch(`${FASTAPI_URL}/marketing/poster/upload`, { method: 'POST', body: form })
+  const res = await fetch(`${FASTAPI_URL}/marketing/poster/upload`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${accessToken}` },
+    body: form,
+  })
   if (!res.ok) {
     const err = (await res.json().catch(() => ({}))) as { detail?: string }
     throw new Error(err.detail ?? `Poster upload failed: ${res.status}`)
@@ -1694,7 +1711,7 @@ export const suggestField = createServerFn({ method: 'POST' })
   .handler(async ({ data }): Promise<{ value: string | Array<string> }> => {
     const empty = data.field === 'hashtags' ? [] : ''
     try {
-      const res = await fetch(`${FASTAPI_URL}/marketing/content/suggest-field`, {
+      const res = await agentFetch('/marketing/content/suggest-field', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1836,7 +1853,7 @@ export const generatePosterImage = createServerFn({ method: 'POST' })
     }
 
     // FastAPI generates + SAVES the poster under a structured backend folder.
-    const res = await fetch(`${FASTAPI_URL}/marketing/poster/banner`, {
+    const res = await agentFetch('/marketing/poster/banner', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1902,6 +1919,58 @@ function parseTimeToHHMM(s?: string | null): string {
   m = t.match(/^(\d{1,2}):(\d{2})$/)
   if (m) return `${m[1]!.padStart(2, '0')}:${m[2]}`
   return '10:00'
+}
+
+// Brand Compliance gate (Agent 5) — runs the real rule-based compliance_agent
+// against one piece of content. Called from the Approve handlers below, once
+// per (day/event, channel) combo, before content is allowed to queue for
+// publish. Never called at publish time — approved content is trusted once.
+export interface ComplianceCheckResult {
+  compliance: 'approved' | 'flagged'
+  flags: string[]
+}
+
+export const checkCompliance = createServerFn({ method: 'POST' })
+  .validator((d: { caption: string; hashtags: string[]; channel: string; offer?: string | null }) => d)
+  .handler(async ({ data }): Promise<ComplianceCheckResult> => {
+    return agentFetchJson<ComplianceCheckResult>('/compliance/check', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        caption: data.caption,
+        hashtags: data.hashtags,
+        channel: data.channel,
+        offer: data.offer ?? null,
+      }),
+    })
+  })
+
+// Checks compliance for every (item, channel) combination and returns a
+// flat list of "<channel>: <flag>" messages — empty if everything's clean.
+// Runs sequentially (not Promise.all) to stay gentle on the rate-limited
+// compliance endpoint for campaigns with many days.
+export async function checkComplianceForItems(
+  items: Array<{ caption?: string | null; hashtags?: string[] | null; offer?: string | null; selected_channels?: string[] | null }>,
+  fallbackChannels: string[],
+): Promise<string[]> {
+  const messages: string[] = []
+  for (const item of items) {
+    if (!item.caption) continue
+    const channels = item.selected_channels?.length ? item.selected_channels : fallbackChannels
+    for (const channel of channels) {
+      try {
+        const result = await checkCompliance({
+          data: { caption: item.caption, hashtags: item.hashtags ?? [], channel, offer: item.offer ?? null },
+        })
+        if (result.compliance === 'flagged') {
+          messages.push(...result.flags.map((f) => `${channel}: ${f}`))
+        }
+      } catch (e) {
+        console.error('[checkComplianceForItems] check failed, allowing through:', e)
+      }
+    }
+  }
+  return messages
 }
 
 export const approveCampaign = createServerFn({ method: 'POST' })
@@ -1984,7 +2053,7 @@ export const suggestCampaignDescription = createServerFn({ method: 'POST' })
   .validator((d: { campaign_name: string; campaign_type: string; occasion?: string }) => d)
   .handler(async ({ data }): Promise<string | null> => {
     try {
-      const res = await fetch(`${FASTAPI_URL}/marketing/campaign/suggest-description`, {
+      const res = await agentFetch('/marketing/campaign/suggest-description', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

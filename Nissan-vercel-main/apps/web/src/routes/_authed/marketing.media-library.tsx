@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect, useMemo } from 'react'
 import { createFileRoute } from '@tanstack/react-router'
-import { getMediaAssets, deleteAsset } from '#/lib/marketing'
+import { getMediaAssets, deleteAsset, getTrashedAssets, softDeleteAsset, restoreAsset } from '#/lib/marketing'
 import type { MediaAsset } from '#/lib/types'
 import { AssetUploadDialog } from '#/components/marketing/AssetUploadDialog'
 import { AssetDetailDrawer } from '#/components/marketing/AssetDetailDrawer'
@@ -13,7 +13,13 @@ import {
 import { cn } from '#/lib/utils'
 
 export const Route = createFileRoute('/_authed/marketing/media-library')({
-  loader: async () => ({ assets: await getMediaAssets({ data: {} }) }),
+  loader: async () => {
+    const [assets, trashed] = await Promise.all([
+      getMediaAssets({ data: {} }),
+      getTrashedAssets(),
+    ])
+    return { assets, trashed }
+  },
   component: MediaLibrary,
 })
 
@@ -55,10 +61,10 @@ function isImage(url: string) {
 }
 
 function MediaLibrary() {
-  const { assets: initialAssets } = Route.useLoaderData()
+  const { assets: initialAssets, trashed: initialTrashed } = Route.useLoaderData()
 
   const [assets, setAssets] = useState<MediaAsset[]>(initialAssets)
-  const [trashed, setTrashed] = useState<MediaAsset[]>([])
+  const [trashed, setTrashed] = useState<MediaAsset[]>(initialTrashed)
   const [favorites, setFavorites] = useState<Set<string>>(new Set())
 
   const [layout, setLayout] = useState<'grid' | 'list'>('grid')
@@ -177,18 +183,27 @@ function MediaLibrary() {
   }
 
   // ---- Soft delete → trash; permanent delete from trash ----
+  // Both persist server-side (marketing_assets.deleted_at, migration 0052) —
+  // previously these only touched React state, so a reload silently
+  // un-deleted everything without the server ever finding out.
   function softDelete(ids: string[]) {
     const moving = assets.filter((a) => ids.includes(a.id))
     setTrashed((t) => [...moving, ...t])
     setAssets((prev) => prev.filter((a) => !ids.includes(a.id)))
     setSelected((s) => s.filter((x) => !ids.includes(x)))
     if (detail && ids.includes(detail.id)) setDetail(null)
+    void Promise.all(ids.map((id) => softDeleteAsset({ data: { assetId: id } }))).catch((e) => {
+      console.error('[media-library] softDelete failed to persist:', e)
+    })
   }
   function restore(ids: string[]) {
     const back = trashed.filter((a) => ids.includes(a.id))
     setAssets((prev) => [...back, ...prev])
     setTrashed((t) => t.filter((a) => !ids.includes(a.id)))
     setSelected((s) => s.filter((x) => !ids.includes(x)))
+    void Promise.all(ids.map((id) => restoreAsset({ data: { assetId: id } }))).catch((e) => {
+      console.error('[media-library] restore failed to persist:', e)
+    })
   }
   async function purge(ids: string[]) {
     setDeleting(true)

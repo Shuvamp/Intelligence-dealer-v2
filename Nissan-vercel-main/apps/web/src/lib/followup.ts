@@ -1,4 +1,5 @@
 import { createServerFn } from '@tanstack/react-start'
+import { agentFetchJson } from './agent-client'
 
 export interface FollowupStep {
   n: number
@@ -28,14 +29,8 @@ export interface FollowupResult {
 export const runFollowup = createServerFn({ method: 'POST' })
   .validator((d: { lead_id: string }) => d)
   .handler(async ({ data }): Promise<FollowupResult> => {
-    const apiUrl =
-      (import.meta.env.VITE_AGENT_API_URL as string | undefined) ?? 'http://localhost:8000'
-    const res = await fetch(`${apiUrl}/followup/${data.lead_id}`, {
+    return agentFetchJson<FollowupResult>(`/followup/${data.lead_id}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
     })
-    if (!res.ok) {
-      throw new Error(`Follow-up agent failed: ${res.status}`)
-    }
-    return res.json() as Promise<FollowupResult>
   })

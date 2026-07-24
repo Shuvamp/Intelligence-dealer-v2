@@ -7,16 +7,16 @@ call, so POST is synchronous — no polling, no persistence.
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+from app.auth import AuthContext, get_current_user
 from agents.marketing_strategy.service import ContextNotFound, suggest_strategies
 
 router = APIRouter()
 
 
 class SuggestRequest(BaseModel):
-    tenant_id: str
     context_id: str
 
 
@@ -38,9 +38,9 @@ class SuggestResponse(BaseModel):
 
 
 @router.post("/suggest", response_model=SuggestResponse)
-async def suggest_endpoint(body: SuggestRequest) -> SuggestResponse:
+async def suggest_endpoint(body: SuggestRequest, auth: AuthContext = Depends(get_current_user)) -> SuggestResponse:
     try:
-        result = await suggest_strategies(body.tenant_id, body.context_id)
+        result = await suggest_strategies(auth.tenant_id, body.context_id)
     except ContextNotFound as e:
         raise HTTPException(status_code=404, detail=str(e))
     return SuggestResponse(**result)
