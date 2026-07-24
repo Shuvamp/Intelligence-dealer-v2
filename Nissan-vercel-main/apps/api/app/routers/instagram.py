@@ -5,11 +5,13 @@ from datetime import datetime, timezone
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import RedirectResponse
+from pydantic import BaseModel
 
 from app.auth import AuthContext, get_current_user
 from app.config import FRONTEND_URL
 from app.services import channel_store, instagram_analytics_store as analytics_store
 from app.services.instagram import (
+    InstagramCommentError,
     build_oauth_url,
     consume_oauth_state,
     create_oauth_state,
@@ -19,6 +21,7 @@ from app.services.instagram import (
     get_instagram_username,
     get_long_lived_token,
     get_media_comments,
+    reply_to_comment,
 )
 
 logger = logging.getLogger(__name__)
@@ -217,6 +220,37 @@ async def instagram_sync(auth: AuthContext = Depends(get_current_user)):
     return {"status": "success", "last_sync": now}
 
 
+def build_audience_series(
+    snapshots: list[dict], date_from: str | None = None, date_to: str | None = None,
+) -> list[dict]:
+    """Follower snapshots → one point per UTC day, with a day-over-day delta.
+
+    The last snapshot of each day wins (snapshots arrive oldest-first). Deltas
+    are computed over the FULL history *before* the range filter, so the first
+    in-range point still shows a real change rather than null. `net` is null
+    only for the very first day ever recorded — nothing to diff against.
+    """
+    by_day: dict[str, int] = {}
+    for snap in snapshots:
+        followers = snap.get("followers")
+        if followers is None:
+            continue
+        by_day[(snap.get("captured_at") or "")[:10]] = followers
+
+    series: list[dict] = []
+    prev: int | None = None
+    for day in sorted(by_day):
+        total = by_day[day]
+        series.append({"date": day, "followers": total, "net": None if prev is None else total - prev})
+        prev = total
+
+    if date_from:
+        series = [p for p in series if p["date"] >= date_from[:10]]
+    if date_to:
+        series = [p for p in series if p["date"] <= date_to[:10]]
+    return series
+
+
 @router.get("/insights")
 async def instagram_insights(
     date_from: str | None = Query(None),
@@ -238,7 +272,7 @@ async def instagram_insights(
         "postsTracked": 0, "postsWithStats": 0,
         "likes": 0, "comments": 0, "engagement": 0, "avgEngagementPerPost": 0,
         "likesMetricsStatus": "unavailable",
-        "topPosts": [], "posts": [],
+        "topPosts": [], "posts": [], "audience": [],
     }
 
     row = await channel_store.get(auth.tenant_id, "instagram", token=auth.token)
@@ -253,6 +287,26 @@ async def instagram_insights(
 
     latest_metrics = await analytics_store.get_latest_post_metrics(auth.tenant_id)
 
+    # Campaign attribution by publish-date window — same rule as the SQL in
+    # refresh_campaign_insights_from_instagram (0053/0055): a post falls under
+    # whichever campaign's [start_date, end_date] range contains its publish
+    # date. Sorted latest-start-first so the first window match wins on overlap.
+    campaigns = await analytics_store.get_campaigns_for_tenant(auth.tenant_id)
+    campaigns.sort(key=lambda c: c.get("start_date") or "", reverse=True)
+    today = datetime.now(timezone.utc).date().isoformat()
+
+    def campaign_for(published_at: str | None) -> str | None:
+        if not published_at:
+            return None
+        day = published_at[:10]
+        for c in campaigns:
+            start = c.get("start_date")
+            if not start or day < start:
+                continue
+            if day <= (c.get("end_date") or today):
+                return c.get("name")
+        return None
+
     per: list[dict] = []
     likes = comments = 0
     # "ok" (likes available on at least one post) wins over any degraded
@@ -266,6 +320,11 @@ async def instagram_insights(
         comments += m.get("comments") or 0
         if likes_status != "ok" and m.get("status"):
             likes_status = m["status"]
+        reach = m.get("reach")
+        engagement_rate = (
+            round(((m.get("likes") or 0) + (m.get("comments") or 0) + (m.get("shares") or 0) + (m.get("saved") or 0)) / reach * 100, 1)
+            if reach else None
+        )
         per.append({
             "mediaId": p["media_id"],
             "caption": p.get("caption"),
@@ -275,11 +334,21 @@ async def instagram_insights(
             "at": p.get("published_at"),
             "likes": m.get("likes"),
             "comments": m.get("comments"),
+            "reach": reach,
+            "impressions": m.get("impressions"),
+            "shares": m.get("shares"),
+            "saved": m.get("saved"),
+            "engagementRate": engagement_rate,
+            "campaign": campaign_for(p.get("published_at")),
             "status": m.get("status"),
         })
 
     engagement = likes + comments
     top = sorted(per, key=lambda x: (x["likes"] or 0) + (x["comments"] or 0), reverse=True)[:10]
+
+    audience = build_audience_series(
+        await analytics_store.get_account_metrics(auth.tenant_id), date_from, date_to,
+    )
 
     return {
         "connected": True,
@@ -294,6 +363,7 @@ async def instagram_insights(
         "likesMetricsStatus": likes_status,
         "topPosts": top,
         "posts": per,
+        "audience": audience,
     }
 
 
@@ -307,6 +377,34 @@ async def instagram_comments(media_id: str = Query(...), auth: AuthContext = Dep
         raise HTTPException(status_code=400, detail="Instagram is not connected")
     comments = await get_media_comments(media_id, row["access_token"])
     return {"media_id": media_id, "comments": comments}
+
+
+class ReplyToCommentRequest(BaseModel):
+    comment_id: str
+    message: str
+
+
+@router.post("/comments/reply")
+async def instagram_reply_to_comment(req: ReplyToCommentRequest, auth: AuthContext = Depends(get_current_user)):
+    """Reply to one Instagram comment from the dashboard's Comments panel —
+    posts through the Graph API so it shows up on the live Instagram post
+    too. No local reply storage: the next GET /comments call re-reads
+    Instagram's own state, so app and Instagram never diverge."""
+    if not req.message.strip():
+        raise HTTPException(status_code=400, detail="Reply message is required")
+    row = await channel_store.get(auth.tenant_id, "instagram", token=auth.token)
+    if not row or row.get("status") != "connected" or not row.get("access_token"):
+        raise HTTPException(status_code=400, detail="Instagram is not connected")
+    try:
+        result = await reply_to_comment(req.comment_id, row["access_token"], req.message.strip())
+    except InstagramCommentError as e:
+        raise HTTPException(status_code=502, detail=str(e))
+    return {
+        "id": result.get("id"),
+        "text": req.message.strip(),
+        "username": row.get("handle"),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
 
 
 @router.post("/analytics/refresh")

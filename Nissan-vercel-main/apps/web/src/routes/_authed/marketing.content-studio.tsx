@@ -17,6 +17,8 @@ import type {
   ChannelConnection,
 } from '#/lib/types'
 import { cn } from '#/lib/utils'
+import { MarketingRouteError } from '#/components/marketing/RouteError'
+import { to12hDisplay, parse12hInput } from '#/components/marketing/time12h'
 
 function ContentStudioSkeleton() {
   return (
@@ -40,6 +42,10 @@ function ContentStudioSkeleton() {
 }
 
 export const Route = createFileRoute('/_authed/marketing/content-studio')({
+  // ?campaign=<id> preselects a campaign — used after the planner wizard
+  // creates one, so the studio opens on the new campaign, not the first.
+  validateSearch: (s: Record<string, unknown>): { campaign?: string } =>
+    typeof s.campaign === 'string' ? { campaign: s.campaign } : {},
   loader: async () => {
     const now = new Date()
     const [campaigns, campaignDays, monthEvents, channels, tenantId, accessToken] = await Promise.all([
@@ -54,6 +60,7 @@ export const Route = createFileRoute('/_authed/marketing/content-studio')({
   },
   pendingComponent: ContentStudioSkeleton,
   component: ContentStudio,
+  errorComponent: ({ reset }) => <MarketingRouteError title="Could not load the content studio" reset={reset} />,
 })
 
 // Preview channel keys. `value` matches the ChannelConnection.channel strings
@@ -218,7 +225,7 @@ function PosterPreview({ vehicle, theme, headline, subheadline, caption, cta, ve
           {cta || 'CTA'}
         </div>
         {vehicleAsset && (
-          <img src={vehicleAsset} alt="" className="h-10 w-10 rounded-[6px] object-cover opacity-60" onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'none' }} />
+          <img src={vehicleAsset} alt="" className="h-10 w-10 rounded-[6px] object-cover opacity-60" onError={(e) => { (e.currentTarget).style.display = 'none' }} />
         )}
       </div>
 
@@ -231,35 +238,8 @@ function PosterPreview({ vehicle, theme, headline, subheadline, caption, cta, ve
   )
 }
 
-function to12hDisplay(val: string): string {
-  const parts = (val || '10:00').split(':').map(Number)
-  const h24 = parts[0] ?? 10
-  const mm = String(parts[1] ?? 0).padStart(2, '0')
-  const ampm = h24 < 12 ? 'AM' : 'PM'
-  const h12 = String(h24 % 12 || 12).padStart(2, '0')
-  return `${h12}:${mm} ${ampm}`
-}
-
-function parse12hInput(raw: string): string | null {
-  const s = raw.trim().toUpperCase()
-  const m12 = s.match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/)
-  if (m12) {
-    let h = parseInt(m12[1]!, 10)
-    const mm = parseInt(m12[2]!, 10)
-    if (h < 1 || h > 12 || mm < 0 || mm > 59) return null
-    if (m12[3] === 'AM' && h === 12) h = 0
-    if (m12[3] === 'PM' && h !== 12) h += 12
-    return `${String(h).padStart(2, '0')}:${String(mm).padStart(2, '0')}`
-  }
-  const m24 = s.match(/^(\d{1,2}):(\d{2})$/)
-  if (m24) {
-    const h = parseInt(m24[1]!, 10)
-    const mm = parseInt(m24[2]!, 10)
-    if (h < 0 || h > 23 || mm < 0 || mm > 59) return null
-    return `${String(h).padStart(2, '0')}:${String(mm).padStart(2, '0')}`
-  }
-  return null
-}
+// to12hDisplay / parse12hInput moved to #/components/marketing/time12h — this
+// file had a byte-for-byte copy of the wizard's. See M4.
 
 // Per-field AI suggest button (small sparkles icon next to a label).
 function SuggestButton({ busy, onClick, title }: { busy: boolean; onClick: () => void; title?: string }) {
@@ -280,6 +260,24 @@ function SuggestButton({ busy, onClick, title }: { busy: boolean; onClick: () =>
 // Module-level cache: vehicle name → asset. Avoids repeated getAssets() calls
 // as the user navigates items within a session.
 const vehicleAssetCache = new Map<string, MediaAsset | null>()
+
+// Every car photo picked for a campaign, the day's own vehicle first. All of
+// them go to the poster generator — a 2-car campaign renders both cars.
+function campaignAssetUrls(camp: CampaignSummary | null | undefined, vehicle?: string): string[] {
+  const assets = (camp?.selected_assets ?? []).filter((a) => a.file_url)
+  return [
+    ...assets.filter((a) => a.vehicle === vehicle),
+    ...assets.filter((a) => a.vehicle !== vehicle),
+  ].map((a) => a.file_url!)
+}
+
+// Errors thrown out of lib/marketing.ts carry raw Supabase/Postgres text (table,
+// constraint and policy names) and FastAPI internals — those used to be rendered
+// straight into the error banner. Log the real cause, show a fixed string.
+function reportError(scope: string, e: unknown, message: string): string {
+  console.error(`[content-studio] ${scope}`, e)
+  return message
+}
 
 function ContentStudio() {
   const { campaigns, campaignDays, monthEvents, channels, accessToken } = Route.useLoaderData()
@@ -306,7 +304,20 @@ function ContentStudio() {
   const [previewOpen, setPreviewOpen] = useState(false)   // hidden by default on load
 
   // ── selection ────────────────────────────────────────────────────────────
-  const [selectedId, setSelectedId] = useState<string>(campaigns[0]?.id ?? EVENTS_ID)
+  const { campaign: campaignParam } = Route.useSearch()
+  const [selectedId, setSelectedId] = useState<string>(campaignParam ?? campaigns[0]?.id ?? EVENTS_ID)
+  // The loader data can still be the cached list on first render after the
+  // planner wizard navigates here, so ?campaign= may name a campaign that is
+  // not in `campaigns` yet. Re-apply it once the fresh list lands.
+  useEffect(() => {
+    if (!campaignParam) return
+    setSelectedId(campaignParam)
+    // Drop the param once the campaign is really in the list, so a later
+    // router.invalidate() (poster generation, save) can't snap the dropdown back.
+    if (campaigns.some((c) => c.id === campaignParam)) {
+      void router.navigate({ to: '.', search: {}, replace: true })
+    }
+  }, [campaignParam, campaigns, router])
   const selectedCampaign: CampaignSummary | null =
     selectedId === EVENTS_ID ? null : (campaigns.find((c) => c.id === selectedId) ?? null)
   const isEvents = selectedId === EVENTS_ID
@@ -318,7 +329,7 @@ function ContentStudio() {
       ? monthEvents.opportunities.map(eventToItem)
       : campaignDays.filter((d) => d.campaign_id === selectedId).map(dayToItem)
     if (Object.keys(savedStatuses).length === 0) return raw
-    return raw.map((it) => savedStatuses[it.key] ? { ...it, content_status: savedStatuses[it.key]! } : it)
+    return raw.map((it) => savedStatuses[it.key] ? { ...it, content_status: savedStatuses[it.key] } : it)
   }, [isEvents, monthEvents, campaignDays, selectedId, savedStatuses])
 
   const [selectedKey, setSelectedKey] = useState<string | null>(null)
@@ -332,7 +343,7 @@ function ContentStudio() {
   // Keep the selected preview channel valid as connections change.
   useEffect(() => {
     if (availableChannels.length > 0 && !availableChannels.some((c) => c.value === channel)) {
-      setChannel(availableChannels[0]!.value)
+      setChannel(availableChannels[0].value)
     }
   }, [availableChannels, channel])
 
@@ -446,7 +457,7 @@ function ContentStudio() {
   // Auto-select first item when the campaign/source changes
   useEffect(() => {
     if (items.length > 0 && !items.some((i) => i.key === selectedKey)) {
-      loadItem(items[0]!)
+      loadItem(items[0])
     } else if (items.length === 0) {
       setSelectedKey(null)
     }
@@ -525,11 +536,9 @@ function ContentStudio() {
     generatingKeysRef.current.add(key)
     setGeneratingKeys(prev => new Set([...prev, key]))
     const camp = campaigns.find(c => c.id === selectedItem.campaign_id)
-    const assetUrl = selectedItem.kind === 'day'
-      ? (camp?.selected_assets?.find(a => a.vehicle === selectedItem.vehicle && a.file_url)?.file_url
-         ?? camp?.selected_assets?.find(a => a.file_url)?.file_url ?? null)
-      : null
+    const assetUrls = selectedItem.kind === 'day' ? campaignAssetUrls(camp, selectedItem.vehicle) : []
     const logoUrl = camp?.selected_logo?.file_url ?? null
+    const logoUrl2 = camp?.selected_logo_2?.file_url ?? null
     generatePosterImage({
       data: {
         kind: selectedItem.kind,
@@ -541,8 +550,9 @@ function ContentStudio() {
         theme: selectedItem.theme,
         headline: selectedItem.headline || selectedItem.theme,
         vehicle: selectedItem.vehicle ?? camp?.vehicles?.[0] ?? 'Nissan',
-        asset_url: assetUrl,
+        asset_urls: assetUrls,
         logo_url: logoUrl,
+        logo_url_2: logoUrl2,
       },
     })
       .then(res => {
@@ -588,7 +598,7 @@ function ContentStudio() {
       if (!res.ai) setError('AI quota reached — template content used. Edit it or retry later.')
       await router.invalidate()
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Generation failed')
+      setError(reportError('generate', e, 'Could not generate content — please try again.'))
     } finally {
       setGenLoading(false)
     }
@@ -615,7 +625,7 @@ function ContentStudio() {
       // Update sidebar badge instantly without reloading all 4 loaders.
       setSavedStatuses(prev => ({ ...prev, [selectedItem.key]: newStatus }))
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Save failed')
+      setError(reportError('save', e, 'Could not save — please try again.'))
     } finally {
       setSaveLoading(false)
     }
@@ -641,7 +651,7 @@ function ContentStudio() {
       await approveCampaign({ data: { campaign_id: selectedCampaign.id } })
       await router.navigate({ to: '/marketing/publishing' })
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Approve failed')
+      setError(reportError('approve campaign', e, 'Could not approve the campaign — please try again.'))
       setApproving(false)
     }
   }
@@ -661,14 +671,15 @@ function ContentStudio() {
     setGeneratingKeys(prev => new Set([...prev, key]))
     setError(null)
     try {
-      const campaignAssetUrl = selectedItem.kind === 'day'
-        ? (selectedCampaign?.selected_assets?.find((a) => a.vehicle === selectedItem.vehicle && a.file_url)?.file_url
-           ?? selectedCampaign?.selected_assets?.find((a) => a.file_url)?.file_url
-           ?? null)
-        : (eventVehicleAsset?.file_url ?? null)
+      const posterAssetUrls = selectedItem.kind === 'day'
+        ? campaignAssetUrls(selectedCampaign, selectedItem.vehicle)
+        : [eventVehicleAsset?.file_url].filter((u): u is string => !!u)
       const campaignLogoUrl = isEvents
         ? (eventLogoAsset?.file_url ?? null)
         : (selectedCampaign?.selected_logo?.file_url ?? null)
+      const campaignLogoUrl2 = isEvents
+        ? null
+        : (selectedCampaign?.selected_logo_2?.file_url ?? null)
       const res = await generatePosterImage({
         data: {
           kind: selectedItem.kind,
@@ -680,8 +691,9 @@ function ContentStudio() {
           theme: selectedItem.theme,
           headline: headline || selectedItem.theme,
           vehicle: selectedItem.vehicle ?? vehicle,
-          asset_url: campaignAssetUrl,
+          asset_urls: posterAssetUrls,
           logo_url: campaignLogoUrl,
+          logo_url_2: campaignLogoUrl2,
           force_regenerate: true,
         },
       })
@@ -694,7 +706,7 @@ function ContentStudio() {
       setPosterCache(prev => ({ ...prev, [key]: displayUrl }))
       await router.invalidate()
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Poster generation failed')
+      setError(reportError('generate poster', e, 'Could not generate the poster — please try again.'))
     } finally {
       generatingKeysRef.current.delete(key)
       setGeneratingKeys(prev => { const n = new Set(prev); n.delete(key); return n })
@@ -737,7 +749,7 @@ function ContentStudio() {
       setPosterCache(prev => ({ ...prev, [key]: displayUrl }))
       await router.invalidate()
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Poster upload failed')
+      setError(reportError('upload poster', e, 'Could not upload the poster — please try again.'))
     } finally {
       setPosterUploading(prev => { const n = new Set(prev); n.delete(key); return n })
     }
@@ -768,7 +780,7 @@ function ContentStudio() {
       })
       setVideoCache(prev => ({ ...prev, [key]: video_url }))
     } catch (e) {
-      setVideoError(e instanceof Error ? e.message : 'Video upload failed')
+      setVideoError(reportError('upload video', e, 'Could not upload the video — please try again.'))
     } finally {
       setVideoUploading(prev => { const n = new Set(prev); n.delete(key); return n })
     }
@@ -789,7 +801,7 @@ function ContentStudio() {
       })
       setVideoCache(prev => { const n = { ...prev }; delete n[key]; return n })
     } catch (e) {
-      setVideoError(e instanceof Error ? e.message : 'Could not remove video')
+      setVideoError(reportError('remove video', e, 'Could not remove the video — please try again.'))
     }
   }
 
@@ -824,7 +836,7 @@ function ContentStudio() {
       setRefineText('')
       await router.invalidate()
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Poster refine failed')
+      setError(reportError('refine poster', e, 'Could not refine the poster — please try again.'))
     } finally {
       setRefining(false)
     }
@@ -850,7 +862,7 @@ function ContentStudio() {
       await approveEvent({ data: { id: selectedItem.event_id!, post_time: eventTime } })
       await router.navigate({ to: '/marketing/publishing' })
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Approve failed')
+      setError(reportError('approve event', e, 'Could not approve the event — please try again.'))
       setApproving(false)
     }
   }
@@ -1119,7 +1131,7 @@ function ContentStudio() {
                   alt={vehicleAsset.name}
                   loading="lazy"
                   className="h-8 w-8 rounded-[6px] object-cover border border-[#FECDD3] shrink-0"
-                  onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'none' }}
+                  onError={(e) => { (e.currentTarget).style.display = 'none' }}
                 />
               ) : (
                 <div className="h-8 w-8 rounded-[6px] bg-[#C3002F]/10 flex items-center justify-center border border-[#FECDD3] shrink-0">
@@ -1210,10 +1222,15 @@ function ContentStudio() {
                   Publish Channels
                 </label>
 
-                {/* Trigger */}
-                <button
-                  type="button"
+                {/* Trigger — a div[role=button], not a real <button>, because it
+                    contains the removable channel chips (real buttons). A button
+                    can't hold interactive descendants; browsers reparent them and
+                    the chips became unclickable/unreachable. */}
+                <div
+                  role="button"
+                  tabIndex={0}
                   onClick={() => setChannelMenuOpen((o) => !o)}
+                  onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setChannelMenuOpen((o) => !o) } }}
                   aria-haspopup="listbox"
                   aria-expanded={channelMenuOpen}
                   className={cn(
@@ -1237,16 +1254,15 @@ function ContentStudio() {
                             {ch.label.charAt(0)}
                           </span>
                           {ch.label}
-                          <span
-                            role="button"
-                            tabIndex={0}
+                          <button
+                            type="button"
                             title={`Remove ${ch.label}`}
+                            aria-label={`Remove ${ch.label}`}
                             onClick={(e) => { e.stopPropagation(); togglePublishChannel(ch.value) }}
-                            onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); togglePublishChannel(ch.value) } }}
                             className="grid h-3.5 w-3.5 place-items-center rounded-full hover:bg-white/30 transition"
                           >
                             <XIcon className="h-2.5 w-2.5" />
-                          </span>
+                          </button>
                         </span>
                       ))
                     )}
@@ -1257,7 +1273,7 @@ function ContentStudio() {
                   <ChevronDown
                     className={cn('h-4 w-4 shrink-0 text-muted-foreground transition-transform', channelMenuOpen && 'rotate-180')}
                   />
-                </button>
+                </div>
 
                 {/* Menu */}
                 {channelMenuOpen && (
@@ -1292,12 +1308,21 @@ function ContentStudio() {
                         const isConnected = conn?.status === 'connected'
                         const checked = selectedChannels.includes(ch.value)
                         return (
-                          <li key={ch.value} role="option" aria-selected={checked}>
+                          // The option itself carries the interaction. It used to
+                          // wrap a separate role="button" div — a nested interactive
+                          // inside role="option", which screen readers announce as
+                          // garbage and keyboard users can't reach. Connected → the
+                          // <li> is the control; not connected → inert <li> holding
+                          // the Connect link, so the two states never nest.
+                          <li
+                            key={ch.value}
+                            role="option"
+                            aria-selected={checked}
+                            tabIndex={isConnected ? 0 : undefined}
+                            onClick={isConnected ? () => { togglePublishChannel(ch.value); setChannel(ch.value) } : undefined}
+                            onKeyDown={isConnected ? (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); togglePublishChannel(ch.value); setChannel(ch.value) } } : undefined}
+                          >
                             <div
-                              role={isConnected ? 'button' : undefined}
-                              tabIndex={isConnected ? 0 : undefined}
-                              onClick={isConnected ? () => { togglePublishChannel(ch.value); setChannel(ch.value) } : undefined}
-                              onKeyDown={isConnected ? (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); togglePublishChannel(ch.value); setChannel(ch.value) } } : undefined}
                               className={cn(
                                 'flex items-center gap-3 px-3 py-2.5 mx-1 rounded-[10px] select-none transition',
                                 isConnected ? 'cursor-pointer hover:bg-muted/40' : 'cursor-default',
@@ -1550,7 +1575,7 @@ function ContentStudio() {
                   <div className="flex flex-col gap-2">
                     <div className="flex items-center gap-2">
                       {eventVehicleAsset?.file_url && (
-                        <img src={eventVehicleAsset.file_url} alt="" className="h-8 w-8 rounded-[6px] object-cover shrink-0 border border-border" onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'none' }} />
+                        <img src={eventVehicleAsset.file_url} alt="" className="h-8 w-8 rounded-[6px] object-cover shrink-0 border border-border" onError={(e) => { (e.currentTarget).style.display = 'none' }} />
                       )}
                       <div className="flex-1">
                         <label className="text-[10px] text-muted-foreground block mb-0.5">Car Photo</label>
@@ -1568,7 +1593,7 @@ function ContentStudio() {
                     </div>
                     <div className="flex items-center gap-2">
                       {eventLogoAsset?.file_url && (
-                        <img src={eventLogoAsset.file_url} alt="" className="h-8 w-8 rounded-[6px] object-contain shrink-0 border border-border bg-white p-0.5" onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'none' }} />
+                        <img src={eventLogoAsset.file_url} alt="" className="h-8 w-8 rounded-[6px] object-contain shrink-0 border border-border bg-white p-0.5" onError={(e) => { (e.currentTarget).style.display = 'none' }} />
                       )}
                       <div className="flex-1">
                         <label className="text-[10px] text-muted-foreground block mb-0.5">Logo</label>
@@ -1714,7 +1739,7 @@ function ContentStudio() {
                   return (
                     <button
                       key={ch.value}
-                      onClick={isConn ? () => setChannel(ch.value as PreviewChannel) : undefined}
+                      onClick={isConn ? () => setChannel(ch.value) : undefined}
                       disabled={!isConn}
                       title={isConn ? ch.label : `${ch.label} — not connected`}
                       className="rounded-[8px] px-2.5 py-1 text-[11px] font-semibold transition disabled:opacity-40 disabled:cursor-not-allowed"
@@ -1791,7 +1816,7 @@ function ContentStudio() {
                             {/* Row body — switches preview (connected only) */}
                             <button
                               type="button"
-                              onClick={isConnected ? () => setChannel(ch.value as PreviewChannel) : undefined}
+                              onClick={isConnected ? () => setChannel(ch.value) : undefined}
                               disabled={!isConnected}
                               className="flex items-center gap-2 flex-1 min-w-0 py-2 pr-2.5 text-left disabled:cursor-not-allowed"
                             >

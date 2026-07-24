@@ -87,7 +87,7 @@ async def _delete(path: str, params: Any) -> None:
 _CAMPAIGN_SELECT = (
     "campaign_id:id,tenant_id,name,objective,status,start_date,end_date,"
     "post_count,published_count,channels,theme,campaign_color,campaign_hashtags,"
-    "posting_time,vehicle,goal,selected_assets,selected_logo,synced_at"
+    "posting_time,vehicle,goal,selected_assets,selected_logo,selected_logo_2,synced_at"
 )
 
 
@@ -111,6 +111,7 @@ async def upsert_campaign(row: dict[str, Any]) -> None:
         "goal": row.get("goal"),
         "selected_assets": row.get("selected_assets"),
         "selected_logo": row.get("selected_logo"),
+        "selected_logo_2": row.get("selected_logo_2"),
         "synced_at": _sync_now(),
     }
     await _post(
@@ -281,24 +282,37 @@ async def reject_opportunity(opp_id: str, tenant_id: str) -> None:
     await _patch("/rest/v1/opportunities", params, {"publish_status": "rejected"})
 
 
-async def publish_campaign(campaign_id: str, tenant_id: str, now_iso: str) -> None:
+def _published_body(now_iso: str, channel_status: str | None) -> dict[str, Any]:
+    """Patch body for a manual publish. `channel_status` (JSON per-platform
+    outcome) is only written when given, matching set_publish_status."""
+    body: dict[str, Any] = {"publish_status": "published", "published_at": now_iso}
+    if channel_status is not None:
+        body["channel_status"] = channel_status
+    return body
+
+
+async def publish_campaign(
+    campaign_id: str, tenant_id: str, now_iso: str, channel_status: str | None = None,
+) -> None:
     """Publish only items whose scheduled time has arrived (or has no schedule)."""
     params = [
         ("campaign_id", f"eq.{campaign_id}"), ("tenant_id", f"eq.{tenant_id}"),
         ("publish_status", "eq.queued"),
         ("or", f"(scheduled_at.is.null,scheduled_at.lte.{now_iso})"),
     ]
-    await _patch("/rest/v1/campaign_days", params, {"publish_status": "published", "published_at": now_iso})
+    await _patch("/rest/v1/campaign_days", params, _published_body(now_iso, channel_status))
 
 
-async def publish_opportunity(opp_id: str, tenant_id: str, now_iso: str) -> None:
+async def publish_opportunity(
+    opp_id: str, tenant_id: str, now_iso: str, channel_status: str | None = None,
+) -> None:
     """Publish only if scheduled time has arrived (or has no schedule)."""
     params = [
         ("id", f"eq.{opp_id}"), ("tenant_id", f"eq.{tenant_id}"),
         ("publish_status", "eq.queued"),
         ("or", f"(scheduled_at.is.null,scheduled_at.lte.{now_iso})"),
     ]
-    await _patch("/rest/v1/opportunities", params, {"publish_status": "published", "published_at": now_iso})
+    await _patch("/rest/v1/opportunities", params, _published_body(now_iso, channel_status))
 
 
 async def process_due(tenant_id: str, now_iso: str) -> None:
@@ -450,9 +464,10 @@ async def list_assets(
     vehicle: str | None = None,
     search: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Active (non-trashed) assets only — see list_trashed_assets for the trash view."""
     params: list[tuple[str, str]] = [
-        ("tenant_id", f"eq.{tenant_id}"), ("deleted_at", "is.null"), ("order", "created_at.desc"),
+        ("tenant_id", f"eq.{tenant_id}"),
+        ("deleted_at", "is.null"),  # trashed assets stay in the table until purged
+        ("order", "created_at.desc"),
     ]
     if asset_type:
         params.append(("asset_type", f"eq.{asset_type}"))
@@ -461,24 +476,6 @@ async def list_assets(
     if search:
         params.append(("name", f"ilike.*{search}*"))
     return await _get("/rest/v1/marketing_assets", params)
-
-
-async def list_trashed_assets(tenant_id: str) -> list[dict[str, Any]]:
-    params = [
-        ("tenant_id", f"eq.{tenant_id}"), ("deleted_at", "not.is.null"),
-        ("order", "deleted_at.desc"),
-    ]
-    return await _get("/rest/v1/marketing_assets", params)
-
-
-async def soft_delete_asset(asset_id: str, tenant_id: str) -> None:
-    params = [("id", f"eq.{asset_id}"), ("tenant_id", f"eq.{tenant_id}")]
-    await _patch("/rest/v1/marketing_assets", params, {"deleted_at": _sync_now()})
-
-
-async def restore_asset(asset_id: str, tenant_id: str) -> None:
-    params = [("id", f"eq.{asset_id}"), ("tenant_id", f"eq.{tenant_id}")]
-    await _patch("/rest/v1/marketing_assets", params, {"deleted_at": None})
 
 
 async def delete_asset(asset_id: str, tenant_id: str) -> None:

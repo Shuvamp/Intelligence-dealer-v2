@@ -74,6 +74,7 @@ export interface DuckCampaignRow {
   goal?: string | null
   selected_assets?: string | null
   selected_logo?: string | null
+  selected_logo_2?: string | null
 }
 
 // Generated post-content columns shared by campaign_days and opportunities.
@@ -202,8 +203,14 @@ export async function approveCampaignDb(campaignId: string, tenantId: string, po
 export async function rejectCampaignDb(campaignId: string, tenantId: string): Promise<void> {
   await apiPost('/db/publishing/reject-campaign', { campaign_id: campaignId, tenant_id: tenantId })
 }
-export async function publishCampaignDb(campaignId: string, tenantId: string): Promise<void> {
-  await apiPost('/db/publishing/publish-campaign', { campaign_id: campaignId, tenant_id: tenantId })
+// `channelStatus` is the JSON-encoded per-platform outcome of the publish push;
+// omit it when there was no per-channel attempt to report.
+export async function publishCampaignDb(
+  campaignId: string, tenantId: string, channelStatus?: string,
+): Promise<void> {
+  await apiPost('/db/publishing/publish-campaign', {
+    campaign_id: campaignId, tenant_id: tenantId, channel_status: channelStatus ?? null,
+  })
 }
 // Manual "Publish Now" calls this instead of publishCampaignDb when the
 // /api/publish fan-out had zero successful channels — see marketing.ts's
@@ -218,8 +225,12 @@ export async function approveEventDb(id: string, tenantId: string, postTime: str
 export async function rejectEventDb(id: string, tenantId: string): Promise<void> {
   await apiPost('/db/publishing/reject-event', { id, tenant_id: tenantId })
 }
-export async function publishEventDb(id: string, tenantId: string): Promise<void> {
-  await apiPost('/db/publishing/publish-event', { id, tenant_id: tenantId })
+export async function publishEventDb(
+  id: string, tenantId: string, channelStatus?: string,
+): Promise<void> {
+  await apiPost('/db/publishing/publish-event', {
+    id, tenant_id: tenantId, channel_status: channelStatus ?? null,
+  })
 }
 // See failCampaignDb above — same idea, event/opportunity side.
 export async function failEventDb(id: string, tenantId: string): Promise<void> {

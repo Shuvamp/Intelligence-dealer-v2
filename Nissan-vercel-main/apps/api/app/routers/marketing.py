@@ -34,7 +34,9 @@ router = APIRouter()
 BRAND_SYSTEM_PROMPT = (
     'You are the marketing agent for "Dealer Intelligence OS", a Nissan dealership marketing platform in India (Tamil Nadu). '
     'Brand voice: Nissan — confident, aspirational, friendly. Indian audience; ₹ for prices. '
-    'Vehicles: Magnite (compact SUV), X-Trail (premium SUV), Kicks, Terrano, Sunny. '
+    'Model lineup for reference only (do NOT recite the whole list — name a model ONLY when the '
+    'specific request features it): Tekton (all-new flagship), Magnite (compact SUV), X-Trail (premium SUV), '
+    'Kicks, Terrano, Sunny. '
     'Always return ONLY the requested JSON. No preamble, no markdown.'
 )
 
@@ -130,6 +132,8 @@ class SuggestDescriptionRequest(BaseModel):
     campaign_name: str
     campaign_type: str
     occasion: str = ""
+    vehicles: list[str] = []
+    goal: str = ""
 
 class SuggestDescriptionResponse(BaseModel):
     description: Optional[str] = None
@@ -380,10 +384,16 @@ class BannerRequest(BaseModel):
     vehicle: Optional[str] = None
     offer: Optional[str] = None
     channel: Optional[str] = None
-    image_b64: Optional[str] = None # car photo (create) OR existing poster (refine), base64
+    image_b64: Optional[str] = None # single car photo (create) OR existing poster (refine), base64
     image_mime: str = "image/jpeg"
+    # Multi-car campaigns: every selected car photo, base64, in render order.
+    # Takes precedence over image_b64 when non-empty.
+    images_b64: list[str] = []
+    images_mime: list[str] = []
     logo_b64: Optional[str] = None  # user-selected logo, base64 — MUST be used as-is
     logo_mime: str = "image/png"
+    logo2_b64: Optional[str] = None  # optional second logo (e.g. Nissan brand) — top-right
+    logo2_mime: str = "image/png"
     instructions: Optional[str] = None  # extra user art-direction / refine comment
     mode: str = "create"            # "create" | "refine"
     force_regenerate: bool = False  # skip disk cache; always call Gemini
@@ -465,14 +475,30 @@ def poster_banner(request: Request, req: BannerRequest, auth: AuthContext = Depe
             storage.remove(SUPABASE_POSTERS_BUCKET, existing)
             logger.info("[poster] force_regenerate — deleted cached %s", existing)
 
+    # Car photos, in render order. images_b64 carries every car the user selected;
+    # image_b64 stays the single-image path (and the existing poster on refine).
+    if req.images_b64:
+        images = [
+            (b64, req.images_mime[i] if i < len(req.images_mime) else "image/jpeg")
+            for i, b64 in enumerate(req.images_b64)
+        ]
+    elif req.image_b64:
+        images = [(req.image_b64, req.image_mime)]
+    else:
+        images = []
+
     # Master prompt assembled in app/poster_prompt.py (single source of truth).
     prompt = build_poster_prompt(
         kind=req.kind, title=req.title, theme=req.theme, headline=req.headline,
         vehicle=req.vehicle, offer=req.offer, channel=req.channel,
-        has_car_image=bool(req.image_b64), has_logo=bool(req.logo_b64),
+        car_image_count=len(images), has_logo=bool(req.logo_b64),
+        has_logo2=bool(req.logo2_b64),
         instructions=req.instructions, mode=req.mode,
     )
-    result = gemini_image(prompt, req.image_b64, req.image_mime, req.logo_b64, req.logo_mime)
+    result = gemini_image(
+        prompt, images,
+        req.logo_b64, req.logo_mime, req.logo2_b64, req.logo2_mime,
+    )
     if not result:
         raise HTTPException(status_code=502, detail="Image generation failed — check Gemini key/quota (see API logs).")
     b64, mime = result
@@ -735,10 +761,13 @@ async def month_plan(month: int, year: int, auth: AuthContext = Depends(get_curr
 def suggest_campaign_description(req: SuggestDescriptionRequest, auth: AuthContext = Depends(get_current_user)):
     if not has_llm():
         return SuggestDescriptionResponse(description=None)
+    vehicles = ", ".join(v for v in req.vehicles if v) or "the featured Nissan vehicles"
     data = llm_json(
         (
             f'Write a 2–3 sentence campaign description for a Nissan dealership campaign: "{req.campaign_name}". '
             f'Type: {req.campaign_type}. Occasion: {req.occasion or "general"}. '
+            f'Featured vehicles: {vehicles}. Primary goal: {req.goal or "general awareness"}. '
+            'Mention ONLY the featured vehicles listed above — do NOT invent or name any other Nissan model. '
             'Keep it concise and action-oriented for the marketing team. '
             'Return JSON: {"description": "..."}'
         ),

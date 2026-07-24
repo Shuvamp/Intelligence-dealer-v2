@@ -1,18 +1,23 @@
 import { createServerFn } from '@tanstack/react-start'
 import { getSupabaseServerClient } from './supabase.server'
 import { agentFetch, agentFetchJson } from './agent-client'
+import { derivePublishNotification } from './publish-notifications'
 import type {
+  CampaignDay,
   CampaignObjective,
   CampaignPlanInput,
   CampaignPlanResult,
   CampaignStatus,
   CampaignSummary,
+  ChannelConnection,
   ContentStatus,
+  LinkedInProfileResult,
   MediaAsset,
   MonthOpportunity,
   MonthPlan,
   OpportunityKind,
   PublishingItem,
+  PublishNotification,
   PublishStatus,
   PostChannel,
   PostStatus,
@@ -20,6 +25,9 @@ import type {
   SelectedAsset,
   YouTubeStatus,
 } from './types'
+// Type-only — erased at compile time, so the native duckdb module is still only
+// ever reached through the existing dynamic import()s. See M3.
+import type { DuckCampaignRow } from './analytics.duckdb'
 
 const FASTAPI_URL = (() => {
   const raw = (
@@ -40,6 +48,44 @@ const POSTER_PUBLIC_URL = (() => {
   const trimmed = raw.replace(/\/$/, '')
   return /^https?:\/\//.test(trimmed) ? trimmed : `https://${trimmed}`
 })()
+
+// ── SSRF guard for server-side image fetches ────────────────────────────────
+// generatePosterImage fetches image URLs (car photos, logos, a base poster to
+// refine) that arrive from the client, then ships the bytes to Gemini. With no
+// host allow-list an attacker could point those at cloud metadata
+// (169.254.169.254), an internal service, or localhost and exfiltrate the
+// response into a poster. Only our own storage + backend origins are ever legit:
+// Supabase Storage (assets/logos), FastAPI (dev asset serving), and the public
+// poster host (refine's base_poster_url is a persisted poster URL).
+const FETCH_ALLOWED_HOSTS: ReadonlySet<string> = new Set(
+  [
+    (import.meta.env.VITE_SUPABASE_URL as string | undefined) ?? '',
+    FASTAPI_URL,
+    POSTER_PUBLIC_URL,
+  ]
+    .map((u) => {
+      try { return new URL(u).host } catch { return '' }
+    })
+    .filter(Boolean),
+)
+
+// Throws unless `raw` is an http(s) URL on an allow-listed host. Callers invoke
+// this immediately before fetch(); the existing per-image try/catch then treats a
+// blocked URL like any other failed fetch (skip the image / fail the refine).
+function assertAllowedImageUrl(raw: string): void {
+  let url: URL
+  try {
+    url = new URL(raw)
+  } catch {
+    throw new Error('Invalid image URL')
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+    throw new Error(`Refusing to fetch non-HTTP(S) URL: ${url.protocol}`)
+  }
+  if (!FETCH_ALLOWED_HOSTS.has(url.host)) {
+    throw new Error(`Refusing to fetch image from disallowed host: ${url.host}`)
+  }
+}
 
 const DEFAULT_CHANNELS = ['Instagram', 'Facebook', 'X']
 
@@ -242,12 +288,29 @@ export const getMarketingAnalytics = createServerFn({ method: 'GET' })
     const endIso = end.toISOString()
     const inRange = (iso?: string | null) => !!iso && iso >= startIso && iso <= endIso
 
+    // campaign_posts used to be fetched whole — every post the tenant has ever
+    // had, on every dashboard load, twice (current + comparison period), only
+    // to be thrown away by inRange() below. Push the same window into Postgres.
+    // The OR mirrors the JS predicate exactly: every consumer of `posts` keeps a
+    // row when either created_at or published_at lands in range, so narrowing on
+    // one column alone would drop rows that currently count.
+    const postWindow =
+      `and(created_at.gte."${startIso}",created_at.lte."${endIso}"),` +
+      `and(published_at.gte."${startIso}",published_at.lte."${endIso}")`
     const [campsRes, insRes, postsRes, leadsRes] = await Promise.all([
+      // Deliberately unbounded: totals.campaigns is an all-time count, and this
+      // also backs the campaign-name lookup for insights older than the window.
       supabase.from('campaigns').select('id, name, status, channels'),
       supabase.from('campaign_insights').select('*').gte('captured_at', startIso).lte('captured_at', endIso),
-      supabase.from('campaign_posts').select('id, title, campaign_id, channel, status, published_at, created_at, vehicle'),
+      supabase.from('campaign_posts')
+        .select('id, title, campaign_id, channel, status, published_at, created_at, vehicle')
+        .or(postWindow),
       supabase.from('leads').select('id, created_at').gte('created_at', startIso).lte('created_at', endIso),
     ])
+    // This result's error was never inspected — a rejected query just produced an
+    // empty post list and a silently blank Channel Performance / Recent Activity.
+    // Still non-fatal (unchanged behavior), but no longer invisible.
+    if (postsRes.error) console.error('[getMarketingAnalytics] campaign_posts query failed:', postsRes.error)
 
     const camps = (campsRes.data ?? []) as Array<{ id: string; name: string; status: string; channels: string[] | null }>
     const nameById = new Map(camps.map((c) => [c.id, c.name]))
@@ -311,6 +374,8 @@ export const getMarketingAnalytics = createServerFn({ method: 'GET' })
       conversionRate: r.impressions ? round1((r.engagement / r.impressions) * 100) : 0,
     })).sort((a, b) => b.reach - a.reach)
 
+    const channelKey = data.channel && data.channel !== 'all' ? data.channel : null
+
     // ── Channel publish volume (REAL — post counts per channel) ─────────────
     const byChannel = new Map<string, AnalyticsChannelVolume>()
     for (const p of posts) {
@@ -322,8 +387,6 @@ export const getMarketingAnalytics = createServerFn({ method: 'GET' })
       if (publishedIn) v.published += 1
       byChannel.set(p.channel, v)
     }
-    const channelVolume = [...byChannel.values()].sort((a, b) => b.total - a.total)
-
     // ── Recent activity feed (real posts in range) ──────────────────────────
     const statusKind = (s: string): AnalyticsActivityItem['kind'] =>
       s === 'published' ? 'published'
@@ -331,10 +394,8 @@ export const getMarketingAnalytics = createServerFn({ method: 'GET' })
       : s === 'approved' ? 'approved'
       : s === 'generated' || s === 'pending_approval' ? 'generated'
       : s === 'draft' ? 'draft' : 'other'
-    const activity: Array<AnalyticsActivityItem> = posts
+    let activity: Array<AnalyticsActivityItem> = posts
       .filter((p) => inRange(p.published_at) || inRange(p.created_at))
-      .sort((a, b) => String(b.published_at ?? b.created_at).localeCompare(String(a.published_at ?? a.created_at)))
-      .slice(0, 12)
       .map((p) => ({
         id: p.id,
         kind: statusKind(p.status),
@@ -345,6 +406,50 @@ export const getMarketingAnalytics = createServerFn({ method: 'GET' })
         at: p.published_at ?? p.created_at,
       }))
 
+    // ── Merge real Instagram account activity (organic + app-published) ────
+    // campaign_posts only captures content created through this app's
+    // Content Studio, but most dealers post to Instagram directly.
+    // instagram_posts (synced by instagram_analytics_poller) tracks the whole
+    // IG account, so Channel Performance / Recent Activity should reflect it
+    // too. Organic media carries no campaign_id, so channelCampaigns
+    // (campaign attribution) is correctly left untouched here.
+    // ponytail: no dedup against campaign_posts by media_id — if the app ever
+    // publishes IG posts through its own pipeline AND the poller backfills
+    // the same media, it'll double-count. Add a media_id column to
+    // campaign_posts and dedupe on it if/when that becomes real traffic.
+    if (!channelKey || channelKey === 'instagram') {
+      try {
+        const qs = new URLSearchParams({ date_from: startIso, date_to: endIso })
+        const res = await agentFetch(`/api/instagram/insights?${qs.toString()}`)
+        if (res.ok) {
+          const ig = (await res.json()) as { posts?: Array<{ mediaId: string; caption: string | null; at: string | null }> }
+          const igPosts = (ig.posts ?? []).filter((p) => inRange(p.at))
+          if (igPosts.length) {
+            const v = byChannel.get('instagram') ?? { channel: 'instagram', total: 0, published: 0 }
+            v.total += igPosts.length
+            v.published += igPosts.length
+            byChannel.set('instagram', v)
+            activity.push(...igPosts.map((p) => ({
+              id: p.mediaId,
+              kind: 'published' as const,
+              title: p.caption?.slice(0, 80) || 'Instagram post',
+              channel: 'instagram',
+              campaign: null,
+              status: 'published',
+              at: p.at,
+            })))
+          }
+        }
+      } catch (e) {
+        console.error('[getMarketingAnalytics] instagram merge failed:', e)
+      }
+    }
+
+    const channelVolume = [...byChannel.values()].sort((a, b) => b.total - a.total)
+    activity = activity
+      .sort((a, b) => String(b.at ?? '').localeCompare(String(a.at ?? '')))
+      .slice(0, 12)
+
     // ── ROI (real) ──────────────────────────────────────────────────────────
     const best = [...byCampaign.values()].sort((a, b) => b.leads - a.leads)[0]
     const postsPublished = posts.filter((p) => p.status === 'published' && inRange(p.published_at)).length
@@ -353,7 +458,6 @@ export const getMarketingAnalytics = createServerFn({ method: 'GET' })
     // campaign_insights has no channel dimension, so when a single channel is
     // selected we only narrow what IS per-channel real: post volume, the
     // campaigns active on that channel, and the activity feed.
-    const channelKey = data.channel && data.channel !== 'all' ? data.channel : null
     let outChannelVolume = channelVolume
     let outActivity = activity
     let channelCampaigns: Array<AnalyticsChannelCampaign> = []
@@ -488,7 +592,22 @@ export interface InstagramPostInsight {
   at: string | null
   likes: number | null
   comments: number | null
+  reach: number | null
+  impressions: number | null
+  shares: number | null
+  saved: number | null
+  engagementRate: number | null
+  campaign: string | null
   status: InstagramMetricsStatus
+}
+
+// One point per UTC day, from real follower snapshots taken by the analytics
+// poller. `net` is the day-over-day delta — null on the very first snapshot,
+// which has nothing to diff against.
+export interface InstagramAudiencePoint {
+  date: string
+  followers: number
+  net: number | null
 }
 
 export interface InstagramInsights {
@@ -504,6 +623,7 @@ export interface InstagramInsights {
   likesMetricsStatus: InstagramMetricsStatus
   topPosts: Array<InstagramPostInsight>
   posts: Array<InstagramPostInsight>
+  audience: Array<InstagramAudiencePoint>
 }
 
 export const getInstagramInsights = createServerFn({ method: 'GET' })
@@ -514,7 +634,7 @@ export const getInstagramInsights = createServerFn({ method: 'GET' })
       postsTracked: 0, postsWithStats: 0,
       likes: 0, comments: 0, engagement: 0, avgEngagementPerPost: 0,
       likesMetricsStatus: 'unavailable',
-      topPosts: [], posts: [],
+      topPosts: [], posts: [], audience: [],
     }
     try {
       const { start, end } = resolveAnalyticsRange(data)
@@ -529,6 +649,52 @@ export const getInstagramInsights = createServerFn({ method: 'GET' })
       console.error('[getInstagramInsights] failed:', e)
       return empty
     }
+  })
+
+export interface InstagramComment {
+  id: string
+  text: string
+  username: string
+  timestamp: string
+  replies?: Array<InstagramComment>
+}
+
+// On-demand comment text for one post (commenter, text, date/time, nested
+// replies) — not batched into getInstagramInsights, fetched only when a user
+// opens a post's comment breakdown, to avoid an N+1 Graph API call per post
+// on every load. Always Instagram's current state, so replies posted from
+// the app OR from Instagram itself both show up here.
+export const getInstagramComments = createServerFn({ method: 'GET' })
+  .validator((d: { mediaId: string }) => d)
+  .handler(async ({ data }): Promise<Array<InstagramComment>> => {
+    try {
+      const qs = new URLSearchParams({ media_id: data.mediaId })
+      const res = await agentFetch(`/api/instagram/comments?${qs.toString()}`)
+      if (!res.ok) return []
+      const body = (await res.json()) as { comments: Array<InstagramComment> }
+      return body.comments ?? []
+    } catch (e) {
+      console.error('[getInstagramComments] failed:', e)
+      return []
+    }
+  })
+
+// Reply to one Instagram comment — posts through the Graph API (Meta Business
+// Suite-style), so it lands on the live Instagram post immediately, not just
+// in this app. Throws on failure so the UI can show the reply didn't send.
+export const replyToInstagramComment = createServerFn({ method: 'POST' })
+  .validator((d: { commentId: string; message: string }) => d)
+  .handler(async ({ data }): Promise<InstagramComment> => {
+    const res = await agentFetch('/api/instagram/comments/reply', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ comment_id: data.commentId, message: data.message }),
+    })
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({})) as { detail?: string }
+      throw new Error(body.detail ?? `Reply failed: ${res.status}`)
+    }
+    return (await res.json()) as InstagramComment
   })
 
 export const getLinkedInOrganizations = createServerFn({ method: 'GET' }).handler(
@@ -567,6 +733,65 @@ export const refreshLinkedInAnalytics = createServerFn({ method: 'POST' }).handl
   },
 )
 
+export const refreshInstagramAnalytics = createServerFn({ method: 'POST' }).handler(
+  async (): Promise<{ status: string }> => {
+    const res = await agentFetch('/api/instagram/analytics/refresh', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+    })
+    if (!res.ok) throw new Error(`Refresh failed: ${res.statusText}`)
+    return res.json()
+  },
+)
+
+// Shared DuckDB row → CampaignSummary mapping. getCampaigns and getDuckCampaigns
+// carried byte-identical copies of this block; the only difference is where the
+// post counts come from (getCampaigns cross-queries live Supabase campaign_posts,
+// getDuckCampaigns uses the row's own aggregate columns), so those are a param.
+// The DuckCampaignRow import is type-only and erased at compile time — the native
+// duckdb module stays out of the module graph exactly as before. See M3.
+function duckRowToCampaign(
+  r: DuckCampaignRow,
+  counts: { postCount: number; publishedCount: number },
+): CampaignSummary {
+  const parsedAssets: SelectedAsset[] = r.selected_assets
+    ? (() => { try { return JSON.parse(r.selected_assets) } catch { return [] } })()
+    : []
+  const parsedLogo: SelectedAsset | null = r.selected_logo
+    ? (() => { try { return JSON.parse(r.selected_logo) } catch { return null } })()
+    : null
+  const parsedLogo2: SelectedAsset | null = r.selected_logo_2
+    ? (() => { try { return JSON.parse(r.selected_logo_2) } catch { return null } })()
+    : null
+  return {
+    id: r.campaign_id,
+    tenant_id: r.tenant_id,
+    location_id: null,
+    name: r.name,
+    theme: r.theme ?? null,
+    objective: (r.objective as CampaignObjective) ?? 'awareness',
+    status: (r.status as CampaignStatus) ?? 'draft',
+    channels: r.channels ?? [],
+    start_date: toDateStr(r.start_date),
+    end_date: toDateStr(r.end_date),
+    budget: null,
+    color: r.campaign_color ?? null,
+    campaign_hashtags: (r.campaign_hashtags as string[] | null) ?? [],
+    created_at: '',
+    updated_at: '',
+    postCount: counts.postCount,
+    publishedCount: counts.publishedCount,
+    selected_assets: parsedAssets,
+    selected_logo: parsedLogo,
+    selected_logo_2: parsedLogo2,
+    vehicles: parsedAssets.length > 0
+      ? [...new Set(parsedAssets.map((a) => a.vehicle))]
+      : (r.vehicle ? r.vehicle.split(',').filter(Boolean) : []),
+    posting_time: r.posting_time ?? null,
+    goal: r.goal ?? null,
+  }
+}
+
 // getCampaigns: primary source is DuckDB (where Campaign Planner writes),
 // with live post counts cross-queried from Supabase campaign_posts.
 export const getCampaigns = createServerFn({ method: 'GET' }).handler(
@@ -580,44 +805,24 @@ export const getCampaigns = createServerFn({ method: 'GET' }).handler(
       .select('campaign_id, status')
     const byId = (postRows ?? []) as Array<{ campaign_id: string | null; status: PostStatus }>
 
+    // Index the posts once. The old code ran two byId.filter() passes per
+    // campaign (O(n·m)); this produces the same numbers in one pass. The key is
+    // kept nullable so a null campaign_id groups exactly as the old === did. M3.
+    const countIndex = new Map<string | null, { postCount: number; publishedCount: number }>()
+    for (const p of byId) {
+      const entry = countIndex.get(p.campaign_id) ?? { postCount: 0, publishedCount: 0 }
+      entry.postCount += 1
+      if (p.status === 'published') entry.publishedCount += 1
+      countIndex.set(p.campaign_id, entry)
+    }
+    const countsFor = (id: string | null) =>
+      countIndex.get(id) ?? { postCount: 0, publishedCount: 0 }
+
     try {
       const { listCampaigns } = await import('./analytics.duckdb')
       const rows = await listCampaigns(tenantId)
       if (rows.length > 0) {
-        return rows.map((r) => {
-          const parsedAssets: SelectedAsset[] = r.selected_assets
-            ? (() => { try { return JSON.parse(r.selected_assets as string) } catch { return [] } })()
-            : []
-          const parsedLogo: SelectedAsset | null = r.selected_logo
-            ? (() => { try { return JSON.parse(r.selected_logo as string) } catch { return null } })()
-            : null
-          return {
-            id: r.campaign_id,
-            tenant_id: r.tenant_id,
-            location_id: null,
-            name: r.name,
-            theme: r.theme ?? null,
-            objective: (r.objective as CampaignObjective) ?? 'awareness',
-            status: (r.status as CampaignStatus) ?? 'draft',
-            channels: (r.channels as string[] | null) ?? [],
-            start_date: toDateStr(r.start_date),
-            end_date: toDateStr(r.end_date),
-            budget: null,
-            color: r.campaign_color ?? null,
-            campaign_hashtags: (r.campaign_hashtags as string[] | null) ?? [],
-            created_at: '',
-            updated_at: '',
-            postCount: byId.filter((p) => p.campaign_id === r.campaign_id).length,
-            publishedCount: byId.filter((p) => p.campaign_id === r.campaign_id && p.status === 'published').length,
-            selected_assets: parsedAssets,
-            selected_logo: parsedLogo,
-            vehicles: parsedAssets.length > 0
-              ? [...new Set(parsedAssets.map((a) => a.vehicle))]
-              : (r.vehicle ? (r.vehicle as string).split(',').filter(Boolean) : []),
-            posting_time: r.posting_time ?? null,
-            goal: r.goal ?? null,
-          }
-        })
+        return rows.map((r) => duckRowToCampaign(r, countsFor(r.campaign_id)))
       }
     } catch { /* fall through to Supabase */ }
 
@@ -626,8 +831,7 @@ export const getCampaigns = createServerFn({ method: 'GET' }).handler(
       .from('campaigns').select('*').order('created_at', { ascending: false })
     return (camps ?? []).map((c: any) => ({
       ...c,
-      postCount: byId.filter((p) => p.campaign_id === c.id).length,
-      publishedCount: byId.filter((p) => p.campaign_id === c.id && p.status === 'published').length,
+      ...countsFor(c.id),
     }))
   },
 )
@@ -642,40 +846,9 @@ export const getDuckCampaigns = createServerFn({ method: 'GET' }).handler(
       if (!tenantId) return []
       const { listCampaigns } = await import('./analytics.duckdb')
       const rows = await listCampaigns(tenantId)
-      return rows.map((r) => {
-        const parsedAssets: SelectedAsset[] = r.selected_assets
-          ? (() => { try { return JSON.parse(r.selected_assets as string) } catch { return [] } })()
-          : []
-        const parsedLogo: SelectedAsset | null = r.selected_logo
-          ? (() => { try { return JSON.parse(r.selected_logo as string) } catch { return null } })()
-          : null
-        return {
-          id: r.campaign_id,
-          tenant_id: r.tenant_id,
-          location_id: null,
-          name: r.name,
-          theme: r.theme ?? null,
-          objective: (r.objective as CampaignObjective) ?? 'awareness',
-          status: (r.status as CampaignStatus) ?? 'draft',
-          channels: (r.channels as string[] | null) ?? [],
-          start_date: toDateStr(r.start_date),
-          end_date: toDateStr(r.end_date),
-          budget: null,
-          color: r.campaign_color ?? null,
-          campaign_hashtags: (r.campaign_hashtags as string[] | null) ?? [],
-          created_at: '',
-          updated_at: '',
-          postCount: r.post_count,
-          publishedCount: r.published_count,
-          selected_assets: parsedAssets,
-          selected_logo: parsedLogo,
-          vehicles: parsedAssets.length > 0
-            ? [...new Set(parsedAssets.map((a) => a.vehicle))]
-            : (r.vehicle ? (r.vehicle as string).split(',').filter(Boolean) : []),
-          posting_time: r.posting_time ?? null,
-          goal: r.goal ?? null,
-        }
-      })
+      return rows.map((r) =>
+        duckRowToCampaign(r, { postCount: r.post_count, publishedCount: r.published_count }),
+      )
     } catch {
       return []
     }
@@ -683,7 +856,7 @@ export const getDuckCampaigns = createServerFn({ method: 'GET' }).handler(
 )
 
 export const getDuckCampaignDays = createServerFn({ method: 'GET' }).handler(
-  async (): Promise<Array<import('./types').CampaignDay>> => {
+  async (): Promise<Array<CampaignDay>> => {
     try {
       const supabase = getSupabaseServerClient()
       const { tenantId } = await authCtx(supabase)
@@ -702,7 +875,7 @@ export const getDuckCampaignDays = createServerFn({ method: 'GET' }).handler(
         hashtags: r.hashtags ?? undefined,
         cta: r.cta ?? undefined,
         offer: r.offer ?? undefined,
-        content_status: (r.content_status as import('./types').ContentStatus) ?? 'pending',
+        content_status: (r.content_status as ContentStatus) ?? 'pending',
         poster_url: r.poster_url ?? undefined,
         video_url: r.video_url ?? undefined,
       }))
@@ -808,12 +981,11 @@ export const generateContent = createServerFn({ method: 'POST' })
 // =====================================================================
 // Media Library — Supabase Postgres (marketing_assets table + Storage)
 // =====================================================================
-import type { ChannelConnection, LinkedInProfileResult } from './types'
 
 async function queryAssets(
   supabase: ReturnType<typeof getSupabaseServerClient>,
   tenantId: string,
-  filters: { asset_type?: string; vehicle?: string; search?: string },
+  filters: { asset_type?: string; vehicle?: string; search?: string; trashed?: boolean; campaign_selected?: boolean },
 ): Promise<Array<MediaAsset>> {
   let query = supabase
     .from('marketing_assets')
@@ -821,21 +993,71 @@ async function queryAssets(
     .eq('tenant_id', tenantId)
     .is('deleted_at', null)
     .order('created_at', { ascending: false })
+  // Trashed rows stay in the table until purged, so every listing has to pick a side.
+  query = filters.trashed ? query.not('deleted_at', 'is', null) : query.is('deleted_at', null)
   if (filters.asset_type) query = query.eq('asset_type', filters.asset_type)
   if (filters.vehicle) query = query.eq('vehicle', filters.vehicle)
-  if (filters.search) query = query.ilike('name', `%${filters.search}%`)
+  // Escape LIKE wildcards so a literal % or _ (or \) typed in the search box
+  // matches literally instead of acting as a pattern. Postgres ILIKE uses \ as
+  // its default escape char; the wrapping %…% stay as the actual wildcards.
+  if (filters.search) {
+    const term = filters.search.replace(/[\\%_]/g, (c) => `\\${c}`)
+    query = query.ilike('name', `%${term}%`)
+  }
+  // Only `true` narrows. campaign_selected is nullable, so testing equality
+  // against false would silently drop every row that has never been picked.
+  if (filters.campaign_selected) query = query.eq('campaign_selected', true)
   const { data, error } = await query
-  if (error) throw new Error(`Failed to list assets: ${error.message}`)
+  // Raw PostgREST text names tables, constraints and RLS policies, and these
+  // messages are rendered verbatim in the UI — log the detail, return a stable
+  // user-facing string. Same pattern as uploadAsset. See S4.
+  if (error) {
+    console.error('[marketing] listAssets failed', error)
+    throw new Error('Could not load assets — please try again.')
+  }
   return (data ?? []) as Array<MediaAsset>
 }
 
 export const getMediaAssets = createServerFn({ method: 'GET' })
-  .validator((d: { asset_type?: string; vehicle?: string; search?: string } | undefined) => d ?? {})
+  .validator((d: { asset_type?: string; vehicle?: string; search?: string; trashed?: boolean; campaign_selected?: boolean } | undefined) => d ?? {})
   .handler(async ({ data }): Promise<Array<MediaAsset>> => {
     const supabase = getSupabaseServerClient()
     const { tenantId } = await authCtx(supabase)
     return queryAssets(supabase, tenantId, data)
   })
+
+// Trash / restore. Trashed assets are also dropped from the campaign selection so
+// a deleted car can't keep showing up in generated posters.
+export const setAssetTrashed = createServerFn({ method: 'POST' })
+  .validator((d: { assetIds: Array<string>; trashed: boolean }) => d)
+  .handler(async ({ data }): Promise<{ ok: true }> => {
+    const supabase = getSupabaseServerClient()
+    const { tenantId } = await authCtx(supabase)
+    const { error } = await supabase
+      .from('marketing_assets')
+      .update(
+        data.trashed
+          ? { deleted_at: new Date().toISOString(), campaign_selected: false, campaign_selected_at: null }
+          : { deleted_at: null },
+      )
+      .in('id', data.assetIds)
+      .eq('tenant_id', tenantId)
+    if (error) {
+      console.error('[marketing] trash update failed', error)
+      throw new Error('Could not update trash — please try again.')
+    }
+    return { ok: true }
+  })
+
+// Upload limits. This is the enforcement point — the media-library client checks
+// the same two values first, but only so the user gets immediate feedback.
+// The ext also picks the stored Content-Type, so an unknown ext used to be stored
+// as image/jpeg: a video or PDF went into a public bucket mislabelled as an image.
+// SVG is excluded deliberately — it is an active document, not a picture.
+const UPLOAD_CONTENT_TYPE: Record<string, string> = {
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif',
+}
+const MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 
 export const uploadAsset = createServerFn({ method: 'POST' })
   .validator((d: {
@@ -847,20 +1069,22 @@ export const uploadAsset = createServerFn({ method: 'POST' })
     const supabase = getSupabaseServerClient()
     const { tenantId } = await authCtx(supabase)
     const { randomUUID } = await import('node:crypto')
-    const ext = (data.filename.split('.').pop() ?? 'jpg').toLowerCase()
+    const ext = (data.filename.split('.').pop() ?? '').toLowerCase()
+    const contentType = UPLOAD_CONTENT_TYPE[ext]
+    if (!contentType) throw new Error('Unsupported file type — upload a PNG, JPG, WEBP or GIF image.')
     const bytes = Buffer.from(data.file_b64, 'base64')
+    if (bytes.length > MAX_UPLOAD_BYTES) throw new Error('File is too large — the limit is 15MB.')
 
     const objectPath = `${tenantId}/${randomUUID()}.${ext}`
-    const contentType =
-      ext === 'png' ? 'image/png'
-      : ext === 'webp' ? 'image/webp'
-      : ext === 'svg' ? 'image/svg+xml'
-      : ext === 'gif' ? 'image/gif'
-      : 'image/jpeg'
     const { error: upErr } = await supabase.storage
       .from('media')
       .upload(objectPath, bytes, { contentType, upsert: false })
-    if (upErr) throw new Error(`Upload failed: ${upErr.message}`)
+    // AssetUploadDialog renders err.message verbatim, so the Supabase/Postgres text
+    // (bucket, table, constraint and policy names) stays server-side.
+    if (upErr) {
+      console.error('[marketing] asset storage upload failed', upErr)
+      throw new Error('Upload failed — please try again.')
+    }
     const fileUrl = supabase.storage.from('media').getPublicUrl(objectPath).data.publicUrl
 
     const { data: row, error: insErr } = await supabase
@@ -873,7 +1097,10 @@ export const uploadAsset = createServerFn({ method: 'POST' })
       })
       .select('*')
       .single()
-    if (insErr) throw new Error(`Failed to save asset: ${insErr.message}`)
+    if (insErr) {
+      console.error('[marketing] asset row insert failed', insErr)
+      throw new Error('Could not save the asset — please try again.')
+    }
     return row as MediaAsset
   })
 
@@ -882,70 +1109,57 @@ export const deleteAsset = createServerFn({ method: 'POST' })
   .handler(async ({ data }): Promise<{ ok: true }> => {
     const supabase = getSupabaseServerClient()
     const { tenantId } = await authCtx(supabase)
-    // Remove the underlying Storage object (best-effort; the DB row removal
-    // below is the source of truth). File URLs are of the form
-    // .../object/public/media/<objectPath>.
-    try {
-      const marker = '/media/'
-      const idx = data.file_url.indexOf(marker)
-      if (idx !== -1) {
-        await supabase.storage.from('media').remove([data.file_url.slice(idx + marker.length)])
-      }
-    } catch {
-      /* best-effort */
-    }
-    const { error } = await supabase
+    // Delete the DB row first (tenant-scoped) and read back its own file_url, so
+    // the Storage object path is derived from OUR record — never the client-supplied
+    // data.file_url, which a caller could point at another tenant's object. No
+    // .single(): a delete matching zero rows returns [] (idempotent), not an error.
+    const { data: rows, error } = await supabase
       .from('marketing_assets')
       .delete()
       .eq('id', data.assetId)
       .eq('tenant_id', tenantId)
-    if (error) throw new Error(`Failed to delete asset: ${error.message}`)
+      .select('file_url')
+    if (error) {
+      console.error('[marketing] asset delete failed', error)
+      throw new Error('Could not delete the asset — please try again.')
+    }
+    // Remove the underlying Storage object (best-effort; the row removal above is
+    // the source of truth). File URLs are of the form
+    // .../object/public/media/<objectPath>.
+    const fileUrl = rows.length > 0 ? (rows[0].file_url as string | undefined) : undefined
+    if (fileUrl) {
+      try {
+        const marker = '/media/'
+        const idx = fileUrl.indexOf(marker)
+        if (idx !== -1) {
+          await supabase.storage.from('media').remove([fileUrl.slice(idx + marker.length)])
+        }
+      } catch {
+        /* best-effort */
+      }
+    }
     return { ok: true }
   })
 
-// Real server-side trash (deleted_at column, migration 0052). Previously
-// "Trash" in marketing.media-library.tsx was pure React state — a page
-// reload silently un-deleted everything since the server was never touched.
-export const getTrashedAssets = createServerFn({ method: 'GET' }).handler(
-  async (): Promise<Array<MediaAsset>> => {
-    const supabase = getSupabaseServerClient()
-    const { tenantId } = await authCtx(supabase)
-    const { data, error } = await supabase
-      .from('marketing_assets')
-      .select('*')
-      .eq('tenant_id', tenantId)
-      .not('deleted_at', 'is', null)
-      .order('deleted_at', { ascending: false })
-    if (error) throw new Error(`Failed to list trashed assets: ${error.message}`)
-    return (data ?? []) as Array<MediaAsset>
-  },
-)
-
-export const softDeleteAsset = createServerFn({ method: 'POST' })
-  .validator((d: { assetId: string }) => d)
+// Toggle whether an asset is picked for the campaign planner. Tenant-shared,
+// durable. campaign_selected_at stamps pick order (first logo → poster top-left).
+export const setAssetCampaignSelected = createServerFn({ method: 'POST' })
+  .validator((d: { assetId: string; selected: boolean }) => d)
   .handler(async ({ data }): Promise<{ ok: true }> => {
     const supabase = getSupabaseServerClient()
     const { tenantId } = await authCtx(supabase)
     const { error } = await supabase
       .from('marketing_assets')
-      .update({ deleted_at: new Date().toISOString() })
+      .update({
+        campaign_selected: data.selected,
+        campaign_selected_at: data.selected ? new Date().toISOString() : null,
+      })
       .eq('id', data.assetId)
       .eq('tenant_id', tenantId)
-    if (error) throw new Error(`Failed to trash asset: ${error.message}`)
-    return { ok: true }
-  })
-
-export const restoreAsset = createServerFn({ method: 'POST' })
-  .validator((d: { assetId: string }) => d)
-  .handler(async ({ data }): Promise<{ ok: true }> => {
-    const supabase = getSupabaseServerClient()
-    const { tenantId } = await authCtx(supabase)
-    const { error } = await supabase
-      .from('marketing_assets')
-      .update({ deleted_at: null })
-      .eq('id', data.assetId)
-      .eq('tenant_id', tenantId)
-    if (error) throw new Error(`Failed to restore asset: ${error.message}`)
+    if (error) {
+      console.error('[marketing] campaign selection update failed', error)
+      throw new Error('Could not update the selection — please try again.')
+    }
     return { ok: true }
   })
 
@@ -1030,7 +1244,7 @@ export const disconnectInstagram = createServerFn({ method: 'POST' })
       return result as { status: string; message: string }
     } catch (e) {
       console.error('[disconnectInstagram] Error:', e)
-      throw new Error(`Failed to disconnect Instagram: ${e instanceof Error ? e.message : String(e)}`)
+      throw new Error('Could not disconnect Instagram — please try again.')
     }
   },
 )
@@ -1091,7 +1305,7 @@ export const disconnectLinkedIn = createServerFn({ method: 'POST' }).handler(
       }
       return response.json() as Promise<{ status: string; message: string }>
     } catch (e) {
-      throw new Error(`Failed to disconnect LinkedIn: ${e instanceof Error ? e.message : String(e)}`)
+      throw new Error('Could not disconnect LinkedIn — please try again.')
     }
   },
 )
@@ -1131,7 +1345,7 @@ export const disconnectYouTube = createServerFn({ method: 'POST' }).handler(
       }
       return response.json() as Promise<{ status: string; message: string }>
     } catch (e) {
-      throw new Error(`Failed to disconnect YouTube: ${e instanceof Error ? e.message : String(e)}`)
+      throw new Error('Could not disconnect YouTube — please try again.')
     }
   },
 )
@@ -1155,7 +1369,7 @@ export const disconnectFacebook = createServerFn({ method: 'POST' }).handler(
       }
       return response.json() as Promise<{ status: string; message: string }>
     } catch (e) {
-      throw new Error(`Failed to disconnect Facebook: ${e instanceof Error ? e.message : String(e)}`)
+      throw new Error('Could not disconnect Facebook — please try again.')
     }
   },
 )
@@ -1189,7 +1403,7 @@ export const disconnectWhatsApp = createServerFn({ method: 'POST' }).handler(
       }
       return response.json() as Promise<{ status: string; message: string }>
     } catch (e) {
-      throw new Error(`Failed to disconnect WhatsApp: ${e instanceof Error ? e.message : String(e)}`)
+      throw new Error('Could not disconnect WhatsApp — please try again.')
     }
   },
 )
@@ -1288,8 +1502,14 @@ export const publishGroupToConnected = createServerFn({ method: 'POST' })
           body: JSON.stringify(body),
         })
         if (!res.ok) {
+          // The raw body can carry FastAPI tracebacks, file paths and Supabase
+          // text, and this string is rendered verbatim in the publish banner —
+          // log it, surface the status code only. See S4.
           const detail = await res.text().catch(() => res.statusText)
-          for (const plat of data.platforms) bump(plat, 'error', `Publish API ${res.status}: ${detail}`)
+          console.error('[marketing] publish API error', res.status, detail)
+          for (const plat of data.platforms) {
+            bump(plat, 'error', `Publish failed (${res.status}) — please try again.`)
+          }
           continue
         }
         const json = (await res.json()) as PublishResult
@@ -1298,10 +1518,31 @@ export const publishGroupToConnected = createServerFn({ method: 'POST' })
           bump(plat, key, r.error ?? r.reason ?? null)
         }
       } catch (e) {
-        const msg = e instanceof Error ? e.message : 'Network error reaching publish API'
-        for (const plat of data.platforms) bump(plat, 'error', msg)
+        // e.message here is transport-level (e.g. "ECONNREFUSED 127.0.0.1:8000")
+        // and leaks the internal backend host/port to the browser.
+        console.error('[marketing] publish API unreachable', e)
+        for (const plat of data.platforms) {
+          bump(plat, 'error', 'Could not reach the publish service — please try again.')
+        }
       }
     }
+
+    // Collapse the per-post tally into one PublishPlatformResult per channel, so
+    // the queue and the notification bell can read a real outcome for a manual
+    // publish (previously only the scheduled auto-publisher wrote this).
+    // A channel with ANY error reads as error — a partial push is not a success.
+    const channelStatus: PublishResult = {}
+    for (const [channel, t] of Object.entries(perChannel)) {
+      const status = t.error > 0 ? 'error' : t.success > 0 ? 'success' : 'skipped'
+      channelStatus[channel] = {
+        status,
+        ...(status === 'error'
+          ? { error: t.message ?? `${t.error}/${t.success + t.skipped + t.error} posts failed` }
+          : {}),
+        ...(status === 'skipped' && t.message ? { reason: t.message } : {}),
+      }
+    }
+    const encoded = Object.keys(channelStatus).length > 0 ? JSON.stringify(channelStatus) : undefined
 
     // Only mark Published if at least one channel actually succeeded — mirrors
     // the scheduled auto-publisher's own logic (publishing_agent.py's
@@ -1310,10 +1551,10 @@ export const publishGroupToConnected = createServerFn({ method: 'POST' })
     // marked Published even when every channel failed.
     const succeeded = posts.length === 0 || Object.values(perChannel).some((v) => v.success > 0)
     if (data.kind === 'campaign') {
-      if (succeeded) await publishCampaignDb(data.group_id, tenantId)
+      if (succeeded) await publishCampaignDb(data.group_id, tenantId, encoded)
       else await failCampaignDb(data.group_id, tenantId)
     } else {
-      if (succeeded) await publishEventDb(data.group_id, tenantId)
+      if (succeeded) await publishEventDb(data.group_id, tenantId, encoded)
       else await failEventDb(data.group_id, tenantId)
     }
 
@@ -1381,6 +1622,7 @@ export const generateCampaignPlan = createServerFn({ method: 'POST' })
       campaign_color: data.campaign_color ?? null,
       selected_assets: data.selected_assets ?? [],
       selected_logo: data.selected_logo ?? null,
+      selected_logo_2: data.selected_logo_2 ?? null,
       days: json.days.map((d) => ({
         date: d.date,
         day_num: d.day_num,
@@ -1424,6 +1666,9 @@ export const createCampaignFromPlan = createServerFn({ method: 'POST' })
           : null,
         selected_logo: data.selected_logo
           ? JSON.stringify(data.selected_logo)
+          : null,
+        selected_logo_2: data.selected_logo_2
+          ? JSON.stringify(data.selected_logo_2)
           : null,
       })
       if (data.days.length > 0) {
@@ -1784,7 +2029,9 @@ export const generatePosterImage = createServerFn({ method: 'POST' })
     campaign_id?: string; day_date?: string; day_num?: number; event_id?: string
     title?: string; theme: string; headline: string
     vehicle?: string; asset_url?: string | null
+    asset_urls?: string[]             // every selected car photo — all are rendered
     logo_url?: string | null         // user-selected logo — passed as-is to Gemini
+    logo_url_2?: string | null       // optional second logo (Nissan brand) — top-right
     instructions?: string            // extra user art-direction / refine comment
     mode?: 'create' | 'refine'
     base_poster_url?: string | null  // existing poster to edit when mode='refine'
@@ -1797,12 +2044,17 @@ export const generatePosterImage = createServerFn({ method: 'POST' })
     const mode = data.mode ?? 'create'
     let imageB64: string | null = null
     let imageMime = 'image/jpeg'
+    // Every car photo for this poster, in render order (multi-vehicle campaigns).
+    const carImages: Array<{ b64: string; mime: string }> = []
     let logoB64: string | null = null
     let logoMime = 'image/png'
+    let logo2B64: string | null = null
+    let logo2Mime = 'image/png'
 
     if (mode === 'refine' && data.base_poster_url) {
       // Refine: the input image is the EXISTING poster (served by FastAPI).
       try {
+        assertAllowedImageUrl(data.base_poster_url)
         const res = await fetch(data.base_poster_url)
         if (res.ok) {
           imageB64 = Buffer.from(await res.arrayBuffer()).toString('base64')
@@ -1816,30 +2068,38 @@ export const generatePosterImage = createServerFn({ method: 'POST' })
       // Create: resolve the car photo — campaign asset for days; most recent
       // vehicle upload for events (and as day fallback). Assets live in
       // Supabase Storage, fetched over HTTP.
-      let assetUrl = data.asset_url ?? null
-      if (!assetUrl) {
+      let assetUrls = (data.asset_urls?.length ? data.asset_urls : [data.asset_url]).filter(
+        (u): u is string => !!u,
+      )
+      if (assetUrls.length === 0) {
         try {
           const { listAssets } = await import('./analytics.duckdb')
           const assets = await listAssets(tenantId, { asset_type: 'vehicle' })
-          assetUrl = assets[0]?.file_url ?? null
+          assetUrls = assets[0]?.file_url ? [assets[0].file_url] : []
         } catch { /* generate without a car photo */ }
       }
-      if (assetUrl) {
+      for (const url of assetUrls) {
         try {
-          const assetRes = await fetch(assetUrl)
+          assertAllowedImageUrl(url)
+          const assetRes = await fetch(url)
           if (assetRes.ok) {
-            imageB64 = Buffer.from(await assetRes.arrayBuffer()).toString('base64')
-            imageMime = assetUrl.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg'
+            carImages.push({
+              b64: Buffer.from(await assetRes.arrayBuffer()).toString('base64'),
+              mime: url.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg',
+            })
           }
         } catch (e) {
-          console.warn('[generatePosterImage] asset fetch failed, text-only generation:', e)
+          console.warn('[generatePosterImage] asset fetch failed, skipping car photo:', e)
         }
       }
+      imageB64 = carImages[0]?.b64 ?? null
+      imageMime = carImages[0]?.mime ?? 'image/jpeg'
 
       // Load user-selected logo — highest priority branding, must arrive before car photo.
       const logoUrl = data.logo_url ?? null
       if (logoUrl) {
         try {
+          assertAllowedImageUrl(logoUrl)
           const logoRes = await fetch(logoUrl)
           if (logoRes.ok) {
             logoB64 = Buffer.from(await logoRes.arrayBuffer()).toString('base64')
@@ -1848,6 +2108,22 @@ export const generatePosterImage = createServerFn({ method: 'POST' })
           }
         } catch (e) {
           console.warn('[generatePosterImage] logo fetch failed, generating without logo:', e)
+        }
+      }
+
+      // Optional second logo (e.g. Nissan brand mark) — rendered top-right.
+      const logoUrl2 = data.logo_url_2 ?? null
+      if (logoUrl2) {
+        try {
+          assertAllowedImageUrl(logoUrl2)
+          const logo2Res = await fetch(logoUrl2)
+          if (logo2Res.ok) {
+            logo2B64 = Buffer.from(await logo2Res.arrayBuffer()).toString('base64')
+            logo2Mime = logoUrl2.toLowerCase().endsWith('.jpg') || logoUrl2.toLowerCase().endsWith('.jpeg')
+              ? 'image/jpeg' : 'image/png'
+          }
+        } catch (e) {
+          console.warn('[generatePosterImage] second logo fetch failed, generating without it:', e)
         }
       }
     }
@@ -1864,8 +2140,12 @@ export const generatePosterImage = createServerFn({ method: 'POST' })
         vehicle: data.vehicle ?? null,
         image_b64: imageB64,
         image_mime: imageMime,
+        images_b64: carImages.map((i) => i.b64),
+        images_mime: carImages.map((i) => i.mime),
         logo_b64: logoB64,
         logo_mime: logoMime,
+        logo2_b64: logo2B64,
+        logo2_mime: logo2Mime,
         instructions: data.instructions ?? null,
         mode,
         force_regenerate: data.force_regenerate ?? false,
@@ -1912,12 +2192,12 @@ function parseTimeToHHMM(s?: string | null): string {
   const t = s.trim()
   let m = t.match(/^(\d{1,2}):(\d{2})\s*([AaPp][Mm])$/)
   if (m) {
-    let h = parseInt(m[1]!, 10) % 12
-    if (/[Pp]/.test(m[3]!)) h += 12
+    let h = parseInt(m[1], 10) % 12
+    if (/[Pp]/.test(m[3])) h += 12
     return `${String(h).padStart(2, '0')}:${m[2]}`
   }
   m = t.match(/^(\d{1,2}):(\d{2})$/)
-  if (m) return `${m[1]!.padStart(2, '0')}:${m[2]}`
+  if (m) return `${m[1].padStart(2, '0')}:${m[2]}`
   return '10:00'
 }
 
@@ -2039,6 +2319,7 @@ export const getPublishing = createServerFn({ method: 'GET' }).handler(
         scheduled_at: r.scheduled_at ?? null,
         publish_status: (r.publish_status as PublishStatus) ?? 'queued',
         published_at: r.published_at ?? null,
+        channel_status: r.channel_status ?? null,
       }))
     } catch (e) {
       console.error('[getPublishing] failed:', e)
@@ -2047,10 +2328,116 @@ export const getPublishing = createServerFn({ method: 'GET' }).handler(
   },
 )
 
+// Publish outcomes for the top-bar bell: what actually landed on each social
+// channel, what failed, and which connected channels a post never reached.
+// Derived from the publishing rows' channel_status JSON — nothing is stored.
+export const getPublishNotifications = createServerFn({ method: 'GET' }).handler(
+  async (): Promise<Array<PublishNotification>> => {
+    try {
+      const supabase = getSupabaseServerClient()
+      const { tenantId } = await authCtx(supabase)
+      if (!tenantId) return []
+
+      const { listPublishingDb } = await import('./analytics.duckdb')
+      const [rows, connected] = await Promise.all([
+        listPublishingDb(tenantId),
+        agentFetchJson<Array<ChannelConnection>>('/api/channels')
+          // Without the channel list we simply can't report "missing" channels.
+          .catch(() => [] as Array<ChannelConnection>),
+      ])
+      const connectedChannels = connected
+        .filter((c) => c.status === 'connected')
+        .map((c) => c.channel)
+
+      return rows
+        .filter((r) => r.publish_status === 'published' || r.publish_status === 'failed')
+        .map((r) => derivePublishNotification(r, connectedChannels))
+        .sort((a, b) => b.at.localeCompare(a.at))
+        .slice(0, 20)
+    } catch (e) {
+      console.error('[getPublishNotifications] failed:', e)
+      return []
+    }
+  },
+)
+
+// =====================================================================
+// DuckDB Analytics — snapshot campaign planner page to analytical store
+// =====================================================================
+
+export const snapshotCampaignPlannerPage = createServerFn({ method: 'POST' })
+  .validator((d: {
+    month: number
+    year: number
+    campaigns: Array<{
+      id: string; name: string; objective: string; status: string
+      start_date: string | null; end_date: string | null
+      postCount: number; publishedCount: number; channels: string[]
+    }>
+    opportunities: Array<{
+      date: string; name: string; kind: string; theme: string; suggestion: string
+    }>
+  }) => d)
+  .handler(async ({ data }) => {
+    const { upsertCampaigns, upsertOpportunities } = await import('./analytics.duckdb')
+    const supabase = getSupabaseServerClient()
+    const { tenantId } = await authCtx(supabase)
+
+    await upsertCampaigns(
+      data.campaigns.map((c) => ({
+        campaign_id: c.id,
+        tenant_id: tenantId,
+        name: c.name,
+        objective: c.objective,
+        status: c.status,
+        start_date: c.start_date ?? null,
+        end_date: c.end_date ?? null,
+        post_count: c.postCount,
+        published_count: c.publishedCount,
+        channels: c.channels ?? [],
+        theme: null,
+        campaign_color: null,
+        campaign_hashtags: [],
+        posting_time: null,
+        vehicle: null,
+        goal: null,
+      })),
+    )
+
+    await upsertOpportunities(
+      data.opportunities.map((o) => ({
+        id: `${tenantId}_${o.date}_${o.name.replace(/\s+/g, '_')}`,
+        tenant_id: tenantId,
+        month: data.month,
+        year: data.year,
+        date: o.date,
+        name: o.name,
+        kind: o.kind,
+        theme: o.theme,
+        suggestion: o.suggestion,
+      })),
+    )
+
+    return { ok: true, campaigns_saved: data.campaigns.length, opportunities_saved: data.opportunities.length }
+  })
+
+export const queryCampaignAnalytics = createServerFn({ method: 'GET' })
+  .validator((d: { month?: number; year?: number }) => d)
+  .handler(async () => {
+    const { listCampaigns, queryObjectiveBreakdown } = await import('./analytics.duckdb')
+    const supabase = getSupabaseServerClient()
+    const { tenantId } = await authCtx(supabase)
+    const [rows, breakdown] = await Promise.all([
+      listCampaigns(tenantId),
+      queryObjectiveBreakdown(tenantId),
+    ])
+    return { rows, breakdown }
+  })
+
 // ── Campaign wizard AI-suggest helpers (FastAPI / NVIDIA NIM) ────────────────
 
 export const suggestCampaignDescription = createServerFn({ method: 'POST' })
-  .validator((d: { campaign_name: string; campaign_type: string; occasion?: string }) => d)
+  .validator((d: { campaign_name: string; campaign_type: string; occasion?: string; vehicles?: string[]; goal?: string }) => d)
   .handler(async ({ data }): Promise<string | null> => {
     try {
       const res = await agentFetch('/marketing/campaign/suggest-description', {
@@ -2060,6 +2447,8 @@ export const suggestCampaignDescription = createServerFn({ method: 'POST' })
           campaign_name: data.campaign_name,
           campaign_type: data.campaign_type,
           occasion: data.occasion ?? '',
+          vehicles: data.vehicles ?? [],
+          goal: data.goal ?? '',
         }),
       })
       if (!res.ok) return null

@@ -165,11 +165,13 @@ async def post_update_opportunity_content(payload: OpportunityContentUpdate, aut
 class CampaignActionRequest(BaseModel):
     campaign_id: str
     post_time: str = "10:00"
+    channel_status: Optional[str] = None
 
 
 class EventActionRequest(BaseModel):
     id: str
     post_time: str = "10:00"
+    channel_status: Optional[str] = None
 
 
 @router.post("/publishing/approve-campaign")
@@ -186,7 +188,7 @@ async def pub_reject_campaign(payload: CampaignActionRequest, auth: AuthContext 
 
 @router.post("/publishing/publish-campaign")
 async def pub_publish_campaign(payload: CampaignActionRequest, auth: AuthContext = Depends(get_current_user)) -> dict:
-    await _ok_or_500(db.publish_campaign, payload.campaign_id, auth.tenant_id, _now_iso())
+    await _ok_or_500(db.publish_campaign, payload.campaign_id, auth.tenant_id, _now_iso(), payload.channel_status)
     return {"ok": True}
 
 
@@ -212,7 +214,7 @@ async def pub_reject_event(payload: EventActionRequest, auth: AuthContext = Depe
 
 @router.post("/publishing/publish-event")
 async def pub_publish_event(payload: EventActionRequest, auth: AuthContext = Depends(get_current_user)) -> dict:
-    await _ok_or_500(db.publish_opportunity, payload.id, auth.tenant_id, _now_iso())
+    await _ok_or_500(db.publish_opportunity, payload.id, auth.tenant_id, _now_iso(), payload.channel_status)
     return {"ok": True}
 
 
@@ -261,26 +263,9 @@ async def get_assets(
     return await _ok_or_500(db.list_assets, auth.tenant_id, asset_type, vehicle, search)
 
 
-@router.get("/assets/trash")
-async def get_trashed_assets(auth: AuthContext = Depends(get_current_user)) -> list[dict]:
-    return await _ok_or_500(db.list_trashed_assets, auth.tenant_id)
-
-
 @router.post("/assets/upsert")
 async def post_upsert_asset(payload: AssetUpsert, auth: AuthContext = Depends(get_current_user)) -> dict:
     await _ok_or_500(db.upsert_asset, {**payload.model_dump(), "tenant_id": auth.tenant_id})
-    return {"ok": True}
-
-
-@router.post("/assets/{asset_id}/trash")
-async def trash_asset(asset_id: str, auth: AuthContext = Depends(get_current_user)) -> dict:
-    await _ok_or_500(db.soft_delete_asset, asset_id, auth.tenant_id)
-    return {"ok": True}
-
-
-@router.post("/assets/{asset_id}/restore")
-async def restore_asset_endpoint(asset_id: str, auth: AuthContext = Depends(get_current_user)) -> dict:
-    await _ok_or_500(db.restore_asset, asset_id, auth.tenant_id)
     return {"ok": True}
 
 

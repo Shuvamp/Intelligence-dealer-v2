@@ -1,27 +1,44 @@
-import { useState, useRef, useEffect, useMemo } from 'react'
+import { useState, useRef, useEffect, useMemo, cloneElement, isValidElement } from 'react'
 import { createFileRoute } from '@tanstack/react-router'
-import { getMediaAssets, deleteAsset, getTrashedAssets, softDeleteAsset, restoreAsset } from '#/lib/marketing'
+import { getMediaAssets, deleteAsset, setAssetCampaignSelected, setAssetTrashed } from '#/lib/marketing'
 import type { MediaAsset } from '#/lib/types'
 import { AssetUploadDialog } from '#/components/marketing/AssetUploadDialog'
 import { AssetDetailDrawer } from '#/components/marketing/AssetDetailDrawer'
 import {
-  Upload, Grid3X3, List, FileText, Search, Trash2,
+  Upload, Grid3X3, List, FileText, Trash2,
   Download, Star, Boxes, Car, Palette, Layers, Sparkles,
-  Clock, Heart, Layout, ChevronRight, Copy, Check, Eye, RotateCcw,
+  Clock, Heart, ChevronRight, Copy, Check, Eye, RotateCcw,
   SlidersHorizontal, FileStack,
 } from 'lucide-react'
 import { cn } from '#/lib/utils'
+import { toast } from 'sonner'
+import { MarketingRouteError } from '#/components/marketing/RouteError'
 
 export const Route = createFileRoute('/_authed/marketing/media-library')({
   loader: async () => {
+    // Same table, different filter, neither depends on the other — the two awaits
+    // ran back to back, so the page waited out both round trips in sequence.
     const [assets, trashed] = await Promise.all([
       getMediaAssets({ data: {} }),
-      getTrashedAssets(),
+      getMediaAssets({ data: { trashed: true } }),
     ])
     return { assets, trashed }
   },
   component: MediaLibrary,
+  pendingComponent: MediaLibrarySkeleton,
+  errorComponent: ({ reset }) => <MarketingRouteError title="Could not load the media library" reset={reset} />,
 })
+
+function MediaLibrarySkeleton() {
+  return (
+    <div className="space-y-6">
+      <div className="h-16 animate-pulse rounded-[14px] bg-muted" />
+      <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
+        {Array.from({ length: 8 }, (_, i) => <div key={i} className="aspect-square animate-pulse rounded-[14px] bg-muted" />)}
+      </div>
+    </div>
+  )
+}
 
 type AssetType = 'vehicle' | 'logo' | 'background' | 'brand_asset'
 type SortKey = 'newest' | 'oldest' | 'name'
@@ -49,6 +66,12 @@ const TYPE_META: Record<AssetType, { label: string; tone: string; badge: string;
 
 const FAV_KEY = 'adip.media.favorites'
 
+// Client-side upload gate — immediate feedback only. The real control is the same
+// pair of checks in `uploadAsset` (lib/marketing.ts); anything here is bypassable.
+// Kept in sync by hand: two constants, one caller each.
+const ALLOWED_UPLOAD_EXT = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif'])
+const MAX_UPLOAD_BYTES = 15 * 1024 * 1024
+
 function fmtBytes(n?: number | null) {
   if (!n) return '—'
   if (n < 1024) return `${n} B`
@@ -57,7 +80,11 @@ function fmtBytes(n?: number | null) {
 }
 
 function isImage(url: string) {
-  return /\.(jpg|jpeg|png|gif|webp|svg|avif)$/i.test(url)
+  // SVG deliberately excluded: an inline-served SVG is an executable document
+  // (stored-XSS vector), so legacy SVGs already in the bucket are shown as a
+  // file icon, never previewed via <img src>. Uploads of SVG are already blocked
+  // server-side (uploadAsset). See S3.
+  return /\.(jpg|jpeg|png|gif|webp|avif)$/i.test(url)
 }
 
 function MediaLibrary() {
@@ -68,13 +95,17 @@ function MediaLibrary() {
   const [favorites, setFavorites] = useState<Set<string>>(new Set())
 
   const [layout, setLayout] = useState<'grid' | 'list'>('grid')
-  const [search, setSearch] = useState('')
   const [view, setView] = useState<View>({ kind: 'all' })
   const [sort, setSort] = useState<SortKey>('newest')
   const [typeFilter, setTypeFilter] = useState<AssetType | 'all'>('all')
   const [vehicleFilter, setVehicleFilter] = useState<string>('all')
 
   const [selected, setSelected] = useState<string[]>([])
+  // Campaign-planner selection — DB-backed (marketing_assets.campaign_selected),
+  // tenant-shared. Seeded from the loaded rows; toggles persist to Supabase.
+  const [campaignSel, setCampaignSel] = useState<Set<string>>(
+    () => new Set(initialAssets.filter((a) => a.campaign_selected).map((a) => a.id)),
+  )
   const [pendingFile, setPendingFile] = useState<PendingFile | null>(null)
   const [uploadOpen, setUploadOpen] = useState(false)
   const [deleting, setDeleting] = useState(false)
@@ -98,6 +129,46 @@ function MediaLibrary() {
       try { localStorage.setItem(FAV_KEY, JSON.stringify([...next])) } catch { /* ignore */ }
       return next
     })
+  }
+
+  // ---- Campaign selection (fed to the campaign planner, persisted to Supabase) ----
+  function toggleCampaign(id: string) {
+    const selecting = !campaignSel.has(id)
+    setCampaignSel((prev) => {
+      const next = new Set(prev)
+      selecting ? next.add(id) : next.delete(id)
+      return next
+    })
+    // Persist; revert the optimistic toggle on failure.
+    setAssetCampaignSelected({ data: { assetId: id, selected: selecting } }).catch(() => {
+      setCampaignSel((prev) => {
+        const next = new Set(prev)
+        selecting ? next.delete(id) : next.add(id)
+        return next
+      })
+    })
+  }
+  function clearCampaign() {
+    const ids = [...campaignSel]
+    setCampaignSel(new Set())
+    // The per-write .catch(() => {}) here swallowed failures outright: the chip
+    // cleared locally while the row stayed flagged in Supabase and came back on
+    // reload. Put back only the ones whose write actually failed.
+    void Promise.allSettled(
+      ids.map((id) => setAssetCampaignSelected({ data: { assetId: id, selected: false } })),
+    ).then((results) => {
+      const failed = ids.filter((_, i) => results[i]?.status === 'rejected')
+      if (failed.length === 0) return
+      for (const r of results) {
+        if (r.status === 'rejected') console.error('[media-library] clear campaign selection failed', r.reason)
+      }
+      setCampaignSel((prev) => new Set([...prev, ...failed]))
+      toast.error(`Could not clear ${failed.length} asset${failed.length === 1 ? '' : 's'} from the campaign — please try again.`)
+    })
+  }
+  function dropFromCampaign(ids: string[]) {
+    // Row is being trashed/deleted — just drop from the local set (flag goes with the row).
+    setCampaignSel((prev) => new Set([...prev].filter((x) => !ids.includes(x))))
   }
 
   // ---- Derived data ----
@@ -133,15 +204,6 @@ function MediaLibrary() {
     let list = base
     if (typeFilter !== 'all') list = list.filter((a) => a.asset_type === typeFilter)
     if (vehicleFilter !== 'all') list = list.filter((a) => a.vehicle === vehicleFilter)
-    if (search.trim()) {
-      const q = search.toLowerCase()
-      list = list.filter(
-        (a) =>
-          a.name.toLowerCase().includes(q) ||
-          a.vehicle?.toLowerCase().includes(q) ||
-          a.sub_category?.toLowerCase().includes(q),
-      )
-    }
     const sorted = [...list]
     if (sort === 'name') sorted.sort((a, b) => a.name.localeCompare(b.name))
     else sorted.sort((a, b) => {
@@ -150,13 +212,25 @@ function MediaLibrary() {
       return sort === 'newest' ? db - da : da - db
     })
     return sorted
-  }, [base, typeFilter, vehicleFilter, search, sort])
+  }, [base, typeFilter, vehicleFilter, sort])
 
   const toggleSel = (id: string) =>
     setSelected((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id]))
 
   // ---- Upload ----
   function ingestFile(file: File) {
+    // Both the file picker and the drop zone route through here, so one gate covers
+    // both. The whole file is read into memory as base64 — an unbounded read was
+    // also the easiest way to hang this tab.
+    const ext = (file.name.split('.').pop() ?? '').toLowerCase()
+    if (!ALLOWED_UPLOAD_EXT.has(ext)) {
+      toast.error('Unsupported file type — upload a PNG, JPG, WEBP or GIF image.')
+      return
+    }
+    if (file.size > MAX_UPLOAD_BYTES) {
+      toast.error(`File is too large (${fmtBytes(file.size)}) — the limit is 15MB.`)
+      return
+    }
     const reader = new FileReader()
     reader.onload = () => {
       const b64 = (reader.result as string).split(',')[1] ?? ''
@@ -183,17 +257,24 @@ function MediaLibrary() {
   }
 
   // ---- Soft delete → trash; permanent delete from trash ----
-  // Both persist server-side (marketing_assets.deleted_at, migration 0052) —
-  // previously these only touched React state, so a reload silently
-  // un-deleted everything without the server ever finding out.
+  // Both write deleted_at through to Supabase — otherwise a "deleted" asset comes
+  // back on the next load. Optimistic UI, rolled back here if the write fails: a
+  // dropped write used to leave the row in Trash locally while it was still live
+  // on the server, so the next load silently resurrected it.
   function softDelete(ids: string[]) {
     const moving = assets.filter((a) => ids.includes(a.id))
+    const wasInCampaign = [...campaignSel].filter((x) => ids.includes(x))
     setTrashed((t) => [...moving, ...t])
     setAssets((prev) => prev.filter((a) => !ids.includes(a.id)))
     setSelected((s) => s.filter((x) => !ids.includes(x)))
+    dropFromCampaign(ids)
     if (detail && ids.includes(detail.id)) setDetail(null)
-    void Promise.all(ids.map((id) => softDeleteAsset({ data: { assetId: id } }))).catch((e) => {
-      console.error('[media-library] softDelete failed to persist:', e)
+    setAssetTrashed({ data: { assetIds: ids, trashed: true } }).catch((err) => {
+      console.error('[media-library] move to trash failed', err)
+      setTrashed((t) => t.filter((a) => !ids.includes(a.id)))
+      setAssets((prev) => [...moving, ...prev])
+      setCampaignSel((prev) => new Set([...prev, ...wasInCampaign]))
+      toast.error(`Could not move ${ids.length === 1 ? 'the asset' : `${ids.length} assets`} to Trash — please try again.`)
     })
   }
   function restore(ids: string[]) {
@@ -201,27 +282,52 @@ function MediaLibrary() {
     setAssets((prev) => [...back, ...prev])
     setTrashed((t) => t.filter((a) => !ids.includes(a.id)))
     setSelected((s) => s.filter((x) => !ids.includes(x)))
-    void Promise.all(ids.map((id) => restoreAsset({ data: { assetId: id } }))).catch((e) => {
-      console.error('[media-library] restore failed to persist:', e)
+    setAssetTrashed({ data: { assetIds: ids, trashed: false } }).catch((err) => {
+      console.error('[media-library] restore failed', err)
+      setAssets((prev) => prev.filter((a) => !ids.includes(a.id)))
+      setTrashed((t) => [...back, ...t])
+      toast.error(`Could not restore ${ids.length === 1 ? 'the asset' : `${ids.length} assets`} — please try again.`)
     })
   }
   async function purge(ids: string[]) {
     setDeleting(true)
     try {
       const list = trashed.filter((a) => ids.includes(a.id))
-      await Promise.all(list.map((a) => deleteAsset({ data: { assetId: a.id, file_url: a.file_url } })))
-      setTrashed((t) => t.filter((a) => !ids.includes(a.id)))
-      setSelected((s) => s.filter((x) => !ids.includes(x)))
+      // allSettled, not all: a rejection used to abandon the remaining deletes
+      // mid-flight and drop nothing from the list, so rows already gone from the
+      // server kept showing in Trash and the failure was silent.
+      const results = await Promise.allSettled(
+        list.map((a) => deleteAsset({ data: { assetId: a.id, file_url: a.file_url } })),
+      )
+      const purged = list.filter((_, i) => results[i]?.status === 'fulfilled').map((a) => a.id)
+      const failed = results.length - purged.length
+      if (purged.length > 0) {
+        setTrashed((t) => t.filter((a) => !purged.includes(a.id)))
+        setSelected((s) => s.filter((x) => !purged.includes(x)))
+      }
+      if (failed > 0) {
+        for (const r of results) {
+          if (r.status === 'rejected') console.error('[media-library] permanent delete failed', r.reason)
+        }
+        toast.error(`Could not delete ${failed} asset${failed === 1 ? '' : 's'} — please try again.`)
+      }
     } finally {
       setDeleting(false)
     }
   }
 
-  function copyUrl(asset: MediaAsset) {
-    navigator.clipboard.writeText(asset.file_url).then(() => {
+  async function copyUrl(asset: MediaAsset) {
+    try {
+      await navigator.clipboard.writeText(asset.file_url)
       setCopiedId(asset.id)
       setTimeout(() => setCopiedId((c) => (c === asset.id ? null : c)), 1500)
-    })
+    } catch (err) {
+      // clipboard is undefined outside a secure context (throws synchronously) and
+      // writeText rejects when the document is unfocused or permission is denied.
+      // Neither was handled, so the copy button just did nothing at all.
+      console.error('[media-library] copy link failed', err)
+      toast.error('Could not copy the link — please copy it manually.')
+    }
   }
 
   const inTrash = view.kind === 'trash'
@@ -236,7 +342,7 @@ function MediaLibrary() {
         isFavorite={detail ? favorites.has(detail.id) : false}
         onToggleFavorite={toggleFavorite}
       />
-      <input ref={fileRef} type="file" accept="image/*,video/*,application/pdf" className="hidden" onChange={onFileChange} />
+      <input ref={fileRef} type="file" accept=".png,.jpg,.jpeg,.webp,.gif" className="hidden" onChange={onFileChange} />
 
       {/* ───────── Sidebar ───────── */}
       <aside className="w-60 shrink-0 border-r border-border bg-white/80 backdrop-blur-sm flex flex-col">
@@ -250,15 +356,6 @@ function MediaLibrary() {
               <p className="text-[10px] text-muted-foreground mt-0.5">Digital Asset Manager</p>
             </div>
           </div>
-          <div className="relative">
-            <Search className="h-3.5 w-3.5 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2" />
-            <input
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search all assets…"
-              className="w-full h-9 pl-8 pr-2.5 rounded-[10px] border border-border bg-white text-[12px] text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-[var(--brand)] focus:ring-2 focus:ring-[color-mix(in_oklab,var(--brand)_18%,transparent)] transition"
-            />
-          </div>
         </div>
 
         <nav className="flex-1 overflow-y-auto px-2.5 pb-3 space-y-0.5">
@@ -267,7 +364,7 @@ function MediaLibrary() {
           <NavItem active={view.kind === 'favorites'} onClick={() => setView({ kind: 'favorites' })} icon={<Heart className="h-4 w-4" />} label="Favorites" count={favorites.size} />
 
           <SectionLabel>Library</SectionLabel>
-          {(['vehicle', 'logo', 'background', 'brand_asset'] as AssetType[]).map((t) => (
+          {(['vehicle', 'logo', 'background'] as AssetType[]).map((t) => (
             <NavItem
               key={t}
               active={view.kind === 'type' && view.type === t}
@@ -277,7 +374,6 @@ function MediaLibrary() {
               count={typeCounts[t]}
             />
           ))}
-          <NavItem active={false} onClick={() => setView({ kind: 'all' })} icon={<Layout className="h-4 w-4 text-emerald-600" />} label="Campaign Assets" count={typeCounts.brand_asset} muted />
 
           {vehicles.length > 0 && (
             <>
@@ -328,7 +424,7 @@ function MediaLibrary() {
                 {view.kind === 'trash' ? 'Trash' : view.kind === 'favorites' ? 'Favorites' : view.kind === 'recent' ? 'Recently Uploaded' : view.kind === 'type' ? `${TYPE_META[view.type].label}s` : view.kind === 'vehicle' ? view.vehicle : 'Media Library'}
               </h1>
               <p className="text-[13px] text-muted-foreground mt-1">
-                {assets.length} {assets.length === 1 ? 'asset' : 'assets'}
+                {filtered.length} {filtered.length === 1 ? 'asset' : 'assets'}
               </p>
             </div>
             {!inTrash && (
@@ -355,24 +451,25 @@ function MediaLibrary() {
           <div className="flex items-center gap-2">
             <span className="text-[12px] text-muted-foreground num">{filtered.length} {filtered.length === 1 ? 'item' : 'items'}</span>
 
-            {selected.length > 0 && (
+            {inTrash && selected.length > 0 && (
               <div className="flex items-center gap-2 ml-2 pl-3 border-l border-border">
                 <span className="text-[12px] font-semibold text-[var(--brand)]">{selected.length} selected</span>
                 <button onClick={() => setSelected([])} className="rounded-[8px] border border-border px-2 py-1 text-[11px] font-semibold hover:bg-muted/40 transition">Clear</button>
-                {inTrash ? (
-                  <>
-                    <button onClick={() => restore(selected)} className="inline-flex items-center gap-1 rounded-[8px] border border-border px-2 py-1 text-[11px] font-semibold hover:bg-muted/40 transition">
-                      <RotateCcw className="h-3 w-3" /> Restore
-                    </button>
-                    <button onClick={() => purge(selected)} disabled={deleting} className="inline-flex items-center gap-1 rounded-[8px] border border-red-200 bg-red-50 px-2 py-1 text-[11px] font-semibold text-[var(--brand)] hover:bg-red-100 transition disabled:opacity-50">
-                      <Trash2 className="h-3 w-3" /> {deleting ? 'Deleting…' : 'Delete forever'}
-                    </button>
-                  </>
-                ) : (
-                  <button onClick={() => softDelete(selected)} className="inline-flex items-center gap-1 rounded-[8px] border border-red-200 bg-red-50 px-2 py-1 text-[11px] font-semibold text-[var(--brand)] hover:bg-red-100 transition">
-                    <Trash2 className="h-3 w-3" /> Move to Trash
-                  </button>
-                )}
+                <button onClick={() => restore(selected)} className="inline-flex items-center gap-1 rounded-[8px] border border-border px-2 py-1 text-[11px] font-semibold hover:bg-muted/40 transition">
+                  <RotateCcw className="h-3 w-3" /> Restore
+                </button>
+                <button onClick={() => purge(selected)} disabled={deleting} className="inline-flex items-center gap-1 rounded-[8px] border border-red-200 bg-red-50 px-2 py-1 text-[11px] font-semibold text-[var(--brand)] hover:bg-red-100 transition disabled:opacity-50">
+                  <Trash2 className="h-3 w-3" /> {deleting ? 'Deleting…' : 'Delete forever'}
+                </button>
+              </div>
+            )}
+            {!inTrash && campaignSel.size > 0 && (
+              <div className="flex items-center gap-2 ml-2 pl-3 border-l border-border">
+                <span className="text-[12px] font-semibold text-[var(--brand)]">{campaignSel.size} selected for campaigns</span>
+                <button onClick={clearCampaign} className="rounded-[8px] border border-border px-2 py-1 text-[11px] font-semibold hover:bg-muted/40 transition">Clear</button>
+                <button onClick={() => softDelete([...campaignSel])} className="inline-flex items-center gap-1 rounded-[8px] border border-red-200 bg-red-50 px-2 py-1 text-[11px] font-semibold text-[var(--brand)] hover:bg-red-100 transition">
+                  <Trash2 className="h-3 w-3" /> Move to Trash
+                </button>
               </div>
             )}
           </div>
@@ -433,11 +530,11 @@ function MediaLibrary() {
                   key={asset.id}
                   asset={asset}
                   index={i}
-                  selected={selected.includes(asset.id)}
+                  selected={inTrash ? selected.includes(asset.id) : campaignSel.has(asset.id)}
                   favorite={favorites.has(asset.id)}
                   copied={copiedId === asset.id}
                   inTrash={inTrash}
-                  onToggleSel={() => toggleSel(asset.id)}
+                  onToggleSel={() => (inTrash ? toggleSel(asset.id) : toggleCampaign(asset.id))}
                   onOpen={() => setDetail(asset)}
                   onCopy={() => copyUrl(asset)}
                   onFav={() => toggleFavorite(asset.id)}
@@ -449,10 +546,10 @@ function MediaLibrary() {
           ) : (
             <ListView
               assets={filtered}
-              selected={selected}
+              selected={inTrash ? selected : [...campaignSel]}
               favorites={favorites}
               inTrash={inTrash}
-              onToggleSel={toggleSel}
+              onToggleSel={inTrash ? toggleSel : toggleCampaign}
               onOpen={setDetail}
               onFav={toggleFavorite}
             />
@@ -469,8 +566,8 @@ function SectionLabel({ children }: { children: React.ReactNode }) {
   return <p className="text-[10px] font-semibold text-muted-foreground/70 px-2.5 pt-3 pb-1 uppercase tracking-wider">{children}</p>
 }
 
-function NavItem({ active, onClick, icon, label, count, muted }: {
-  active: boolean; onClick: () => void; icon: React.ReactNode; label: string; count: number; muted?: boolean
+function NavItem({ active, onClick, icon, label, count }: {
+  active: boolean; onClick: () => void; icon: React.ReactNode; label: string; count: number
 }) {
   return (
     <button
@@ -480,7 +577,7 @@ function NavItem({ active, onClick, icon, label, count, muted }: {
         active ? 'bg-[color-mix(in_oklab,var(--brand)_12%,transparent)] text-[var(--brand)]' : 'text-foreground hover:bg-muted/50',
       )}
     >
-      <span className={cn('shrink-0', active ? 'text-[var(--brand)]' : muted ? 'text-muted-foreground' : '')}>{icon}</span>
+      <span className={cn('shrink-0', active && 'text-[var(--brand)]')}>{icon}</span>
       <span className="text-[12px] font-semibold flex-1 truncate">{label}</span>
       <span className={cn('text-[10px] font-semibold num px-1.5 py-0.5 rounded-md', active ? 'bg-white/70 text-[var(--brand)]' : 'text-muted-foreground bg-muted/60 group-hover:bg-white')}>{count}</span>
     </button>
@@ -515,6 +612,23 @@ function AssetCard({ asset, index, selected, favorite, copied, inTrash, onToggle
   const [loaded, setLoaded] = useState(false)
   const image = isImage(asset.file_url)
   const meta = TYPE_META[asset.asset_type]
+
+  // Cross-origin <a download> is ignored (Supabase Storage is a different origin),
+  // so a click navigates to the file instead of saving it — and for a legacy SVG
+  // served inline that navigation is the XSS trigger. Supabase honors a `download`
+  // query param → Content-Disposition: attachment. Computed without `window` so
+  // SSR and client render the same href (no hydration mismatch); legacy relative
+  // URLs are same-origin and keep the plain download attribute. See S3 / M17.
+  const downloadHref = (() => {
+    if (!/^https?:\/\//i.test(asset.file_url)) return asset.file_url
+    try {
+      const u = new URL(asset.file_url)
+      u.searchParams.set('download', asset.name)
+      return u.toString()
+    } catch {
+      return asset.file_url
+    }
+  })()
 
   return (
     <div
@@ -564,6 +678,9 @@ function AssetCard({ asset, index, selected, favorite, copied, inTrash, onToggle
               src={asset.file_url}
               alt={asset.name}
               loading="lazy"
+              // On a full page load the image can finish before React hydrates, so
+              // onLoad never fires and the thumbnail stays invisible. Catch that here.
+              ref={(el) => { if (el?.complete) setLoaded(true) }}
               onLoad={() => setLoaded(true)}
               onError={() => setLoaded(true)}
               className={cn('w-full h-full object-cover transition-all duration-500 group-hover:scale-[1.06]', loaded ? 'opacity-100' : 'opacity-0')}
@@ -586,7 +703,7 @@ function AssetCard({ asset, index, selected, favorite, copied, inTrash, onToggle
           ) : (
             <>
               <ActionPill title="Download" onClick={(e) => { e.stopPropagation() }} asChild>
-                <a href={asset.file_url} download={asset.name} onClick={(e) => e.stopPropagation()}><Download className="h-3.5 w-3.5" /></a>
+                <a href={downloadHref} download={asset.name} onClick={(e) => e.stopPropagation()}><Download className="h-3.5 w-3.5" /></a>
               </ActionPill>
               <ActionPill title={copied ? 'Copied!' : 'Copy URL'} onClick={(e) => { e.stopPropagation(); onCopy() }}>
                 {copied ? <Check className="h-3.5 w-3.5 text-emerald-300" /> : <Copy className="h-3.5 w-3.5" />}
@@ -621,7 +738,16 @@ function ActionPill({ children, title, onClick, tone, asChild }: {
     'h-8 w-8 rounded-[10px] flex items-center justify-center backdrop-blur-sm transition-all hover:scale-110',
     tone === 'danger' ? 'bg-white/90 text-[var(--brand)] hover:bg-white' : 'bg-white/90 text-foreground hover:bg-white',
   )
-  if (asChild) return <span className={cls} title={title} onClick={onClick}>{children}</span>
+  // asChild renders the caller's element (e.g. a download <a>) AS the pill, so the
+  // element itself is the full-size, keyboard-focusable target — not a non-focusable
+  // <span> wrapper around a tiny icon. Child keeps its own onClick (it already stops
+  // propagation), so we merge styling/title only.
+  if (asChild && isValidElement<{ className?: string; title?: string }>(children)) {
+    return cloneElement(children, {
+      className: cn(cls, children.props.className),
+      title,
+    })
+  }
   return <button className={cls} title={title} onClick={onClick}>{children}</button>
 }
 

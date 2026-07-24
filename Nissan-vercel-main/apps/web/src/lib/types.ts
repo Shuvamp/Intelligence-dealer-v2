@@ -419,6 +419,7 @@ export interface CampaignSummary extends Campaign {
   goal?: string | null
   selected_assets?: SelectedAsset[]
   selected_logo?: SelectedAsset | null
+  selected_logo_2?: SelectedAsset | null
 }
 
 export interface CampaignScorecard extends CampaignInsight {
@@ -573,7 +574,9 @@ export interface MediaAsset {
   file_size?: number | null
   metadata?: string | null
   created_at: string
-  deleted_at?: string | null   // soft-delete marker for Media Library trash (migration 0052)
+  campaign_selected?: boolean | null      // picked for the campaign planner
+  campaign_selected_at?: string | null     // pick order (top-left logo first)
+  deleted_at?: string | null               // soft-delete marker for Media Library trash (migration 0056)
 }
 
 export interface SelectedAsset {
@@ -635,28 +638,17 @@ export interface PublishPlatformResult {
 }
 export type PublishResult = Record<string, PublishPlatformResult>
 
-// ---- Reports ----
-
-export interface ReportsData {
-  sales: {
-    totalLeads: number
-    won: number
-    lost: number
-    conversionRate: number // %
-    pipelineValue: number
-    wonValue: number
-  }
-  sources: Array<{ source: LeadSource; count: number; won: number; conversionRate: number }>
-  campaigns: Array<{ name: string; leads: number; conversionRate: number; costPerLead: number; spend: number }>
-  team: Array<{
-    name: string
-    role: UserRole | null
-    total: number
-    won: number
-    hot: number
-    conversionRate: number
-    pipelineValue: number
-  }>
+// A publish outcome rendered in the top-bar notification bell. Derived from a
+// publishing row's channel_status + the tenant's connected channels — there is
+// no publish-notifications table.
+export interface PublishNotification {
+  id: string
+  title: string                                             // "Diwali Campaign · 12 Jun"
+  at: string                                                // published_at (or scheduled_at) ISO
+  tone: 'success' | 'partial' | 'error'
+  posted: Array<string>                                     // channels that succeeded
+  failed: Array<{ channel: string; message: string | null }>
+  missing: Array<{ channel: string; message: string | null }> // connected but not published to
 }
 
 // ---- Subscription / account ----
@@ -700,6 +692,7 @@ export interface CampaignPlanInput {
   campaign_color?: string | null
   selected_assets?: SelectedAsset[]
   selected_logo?: SelectedAsset | null
+  selected_logo_2?: SelectedAsset | null
 }
 
 export interface CampaignDay extends GeneratedContent {
@@ -722,6 +715,7 @@ export interface CampaignPlanResult {
   campaign_color?: string | null
   selected_assets?: SelectedAsset[]
   selected_logo?: SelectedAsset | null
+  selected_logo_2?: SelectedAsset | null
 }
 
 export interface DealershipMember {
