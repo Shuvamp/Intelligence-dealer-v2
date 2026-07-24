@@ -5,9 +5,19 @@ Supabase-issued access tokens do NOT carry custom tenant_id/role claims here —
 public.tenant_id()/user_role() (the SQL functions RLS policies call) resolve
 identity by joining auth.uid() against public.users instead. This module does
 the equivalent lookup at the API layer: verify the JWT locally (fast, no
-network), then resolve tenant_id/role with ONE PostgREST call made using the
-caller's OWN token — which doubles as a live proof that Supabase itself
-accepts the token, not just that it decodes.
+network for HS256; one cached JWKS fetch for ES256/RS256 — see below), then
+resolve tenant_id/role with ONE PostgREST call made using the caller's OWN
+token — which doubles as a live proof that Supabase itself accepts the token,
+not just that it decodes.
+
+Two token shapes exist in the wild: legacy static keys (SUPABASE_ANON_KEY /
+SUPABASE_SERVICE_KEY) are HS256, signed with the shared SUPABASE_JWT_SECRET.
+Real user session tokens, once a project has "JWT Signing Keys" enabled in
+Supabase, are ES256 (or RS256) instead — asymmetric, verified against
+Supabase's own published public keys (JWKS), not the shared secret. Picking
+the wrong verifier for a given token's `alg` fails closed (PyJWT rejects an
+algorithm it wasn't told to allow), so _decode branches on the token's own
+declared algorithm rather than guessing.
 
 There is no fallback identity anywhere in this module. Every failure mode
 raises an HTTPException; nothing silently substitutes a default/demo tenant.
@@ -31,16 +41,38 @@ class AuthContext:
     token: str  # raw bearer token — pass to app.supabase_client.rls_headers()
 
 
-def _decode(token: str) -> dict:
+# Supabase's public signing-key set for asymmetric (ES256/RS256) session
+# tokens. PyJWKClient fetches once and caches by kid, so this costs one
+# network round trip total per process lifetime (per new kid), not per request.
+_jwks_client = jwt.PyJWKClient(f"{SUPABASE_URL}/auth/v1/.well-known/jwks.json")
+
+
+def _decode(token: str, *, verify_exp: bool = True) -> dict:
     try:
+        alg = jwt.get_unverified_header(token).get("alg")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="Invalid token")
+
+    try:
+        if alg == "HS256":
+            # Legacy shared-secret tokens (the static anon/service keys).
+            key = SUPABASE_JWT_SECRET
+        else:
+            # Real user session tokens on a project with asymmetric JWT
+            # signing keys enabled (ES256/RS256) — verify against Supabase's
+            # own published public key for this token's kid.
+            key = _jwks_client.get_signing_key_from_jwt(token).key
         return jwt.decode(
             token,
-            SUPABASE_JWT_SECRET,
-            algorithms=["HS256"],
+            key,
+            algorithms=[alg] if alg else ["HS256"],
             audience="authenticated",
+            options={"verify_exp": verify_exp},
         )
     except jwt.ExpiredSignatureError:
         raise HTTPException(status_code=401, detail="Token expired")
+    except jwt.PyJWKClientError:
+        raise HTTPException(status_code=401, detail="Could not verify caller identity")
     except jwt.InvalidTokenError:
         raise HTTPException(status_code=401, detail="Invalid token")
 
@@ -114,13 +146,10 @@ def rate_limit_key(request: Request) -> str:
     token = authorization.removeprefix("Bearer ").strip() if authorization.startswith("Bearer ") else ""
     if token:
         try:
-            claims = jwt.decode(
-                token, SUPABASE_JWT_SECRET, algorithms=["HS256"],
-                audience="authenticated", options={"verify_exp": False},
-            )
+            claims = _decode(token, verify_exp=False)
             user_id = claims.get("sub")
             if user_id:
                 return f"user:{user_id}"
-        except jwt.InvalidTokenError:
+        except HTTPException:
             pass
     return get_remote_address(request)
