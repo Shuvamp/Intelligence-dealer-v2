@@ -1,6 +1,7 @@
 import type { CSSProperties, ReactNode } from 'react'
 import { Sidebar } from './Sidebar'
 import { TopBar } from './TopBar'
+import { VoiceAssistantFAB } from '#/components/marketing/voice-assistant/VoiceAssistantFAB'
 import type { PublishNotification, SessionUser } from '#/lib/types'
 
 export function AppShell({
@@ -27,6 +28,7 @@ export function AppShell({
           <div className="mx-auto w-full max-w-[1240px] px-6 py-7">{children}</div>
         </main>
       </div>
+      <VoiceAssistantFAB />
     </div>
   )
 }

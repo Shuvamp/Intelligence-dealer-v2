@@ -71,7 +71,7 @@ const browserVoiceProvider: VoiceProvider = {
     recognition.continuous = true
     recognition.interimResults = true
     recognition.maxAlternatives = 1
-    recognition.lang = opts.lang ?? 'en-US'
+    recognition.lang = opts.lang ?? DEFAULT_VOICE_LANG
 
     recognition.onaudiostart = () => cb.onAudioStart?.()
     recognition.onspeechstart = () => cb.onSpeechStart?.()
@@ -118,7 +118,36 @@ const browserVoiceProvider: VoiceProvider = {
   },
 }
 
+// ─── Support detection ───────────────────────────────────────────────────────
+//
+// Shared by every voice-input consumer (CampaignPlannerWizard, the Voice
+// Assistant widget) so browser-capability judgement lives in one place.
+// Chrome/Edge route audio to Google's STT service (full). Safari has webkit
+// SpeechRecognition but flaky (partial). Firefox has none.
+
+export interface VoiceSupport {
+  level: 'full' | 'partial' | 'none'
+  label: string
+}
+
+export function detectVoiceSupport(): VoiceSupport {
+  if (typeof window === 'undefined') return { level: 'none', label: '' }
+  if (!getSpeechRecognitionCtor()) return { level: 'none', label: 'Not supported' }
+  const ua = navigator.userAgent
+  const isEdge = /Edg\//.test(ua)
+  const isChrome = /Chrome\//.test(ua) && !/Edg\/|OPR\//.test(ua)
+  const isSafari = /Safari\//.test(ua) && !/Chrome\//.test(ua)
+  if (isChrome || isEdge) return { level: 'full', label: 'Supported' }
+  if (isSafari) return { level: 'partial', label: 'Partial support' }
+  return { level: 'full', label: 'Supported' }
+}
+
 // ─── Selector ────────────────────────────────────────────────────────────────
+
+// Indian English — better resolves Tanglish (Tamil/English code-switching)
+// than the bare 'en-US' default, since Chromium's recognizer picks a regional
+// language/accent model from this tag.
+export const DEFAULT_VOICE_LANG = 'en-IN'
 
 const DEFAULT_PROVIDER: VoiceProviderId = 'browser'
 

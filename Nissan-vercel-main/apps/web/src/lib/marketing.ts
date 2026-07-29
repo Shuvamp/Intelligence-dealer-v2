@@ -1715,6 +1715,72 @@ export const createCampaignFromPlan = createServerFn({ method: 'POST' })
   })
 
 // =====================================================================
+// Voice Campaign Assistant — conversational slot-filling proxy.
+// Thin proxy only (per the BFF rule) — all extraction/state-machine logic
+// lives in FastAPI's POST /marketing/voice/turn (app/routers/marketing.py).
+// =====================================================================
+
+export interface VoiceSlots {
+  campaign_type: string | null
+  vehicles: string[]
+  start_date: string | null
+  end_date: string | null
+  posting_time: string | null
+  goal: string | null
+  campaign_name: string | null
+  notes: string | null
+}
+
+export interface VoiceTurnRequest {
+  session_id: string
+  utterance: string
+  history: Array<{ role: 'user' | 'assistant'; text: string }>
+  slots: VoiceSlots
+  today: string
+  prior_status: 'collecting' | 'confirming' | 'ready' | 'cancelled' | null
+}
+
+export interface VoiceTurnResponse {
+  reply_text: string
+  slots: VoiceSlots
+  missing_slots: string[]
+  status: 'collecting' | 'confirming' | 'ready' | 'cancelled'
+}
+
+// Every car photo picked for a campaign, the given vehicle's own photo(s)
+// first. All of them go to the poster generator — a 2-car campaign renders
+// both cars. Hoisted here (from marketing.content-studio.tsx) so the Voice
+// Assistant widget can reuse the exact same asset-ordering logic. Takes just
+// the one field it needs (not a full CampaignSummary) so callers that only
+// have a partial/in-flight campaign shape (e.g. before it's persisted) don't
+// need an unsafe cast.
+export function campaignAssetUrls(
+  camp: Pick<CampaignSummary, 'selected_assets'> | null | undefined,
+  vehicle?: string,
+): string[] {
+  const assets = (camp?.selected_assets ?? []).filter((a) => a.file_url)
+  return [
+    ...assets.filter((a) => a.vehicle === vehicle),
+    ...assets.filter((a) => a.vehicle !== vehicle),
+  ].map((a) => a.file_url!)
+}
+
+export const runVoiceTurn = createServerFn({ method: 'POST' })
+  .validator((d: VoiceTurnRequest) => d)
+  .handler(async ({ data }): Promise<VoiceTurnResponse> => {
+    const res = await agentFetch('/marketing/voice/turn', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    })
+    if (!res.ok) {
+      const errText = await res.text().catch(() => res.statusText)
+      throw new Error(`[FastAPI] voice turn failed: ${res.status} ${errText}`)
+    }
+    return res.json() as Promise<VoiceTurnResponse>
+  })
+
+// =====================================================================
 // Monthly Events — calendar opportunities + AI post content (auto on view).
 // Fetches Calendarific opportunities, persists them, and batch-generates
 // post content for any event still pending. Idempotent: already-generated
@@ -2066,12 +2132,17 @@ export const generatePosterImage = createServerFn({ method: 'POST' })
       if (!imageB64) throw new Error('Could not load the existing poster to refine — regenerate it first.')
     } else {
       // Create: resolve the car photo — campaign asset for days; most recent
-      // vehicle upload for events (and as day fallback). Assets live in
-      // Supabase Storage, fetched over HTTP.
+      // vehicle upload for genuinely vehicle-agnostic events (and as day
+      // fallback). Assets live in Supabase Storage, fetched over HTTP.
       let assetUrls = (data.asset_urls?.length ? data.asset_urls : [data.asset_url]).filter(
         (u): u is string => !!u,
       )
-      if (assetUrls.length === 0) {
+      // Only guess a photo when the caller didn't name a car at all. If a
+      // specific vehicle WAS requested but its asset didn't resolve, generate
+      // without a photo rather than silently substituting a different,
+      // unrelated car's picture (previously this fired on any empty
+      // resolution and could show e.g. a Tekton poster for a Magnite ask).
+      if (assetUrls.length === 0 && !data.vehicle) {
         try {
           const { listAssets } = await import('./analytics.duckdb')
           const assets = await listAssets(tenantId, { asset_type: 'vehicle' })

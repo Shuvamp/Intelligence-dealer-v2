@@ -5,7 +5,7 @@ import {
   saveDayContent, saveEventContent, generateDayContent, generateEventContent, suggestField,
   approveCampaign, approveEvent, generatePosterImage, getChannelStatus,
   getCurrentTenantId, uploadContentVideo, saveContentVideoUrl,
-  uploadContentPoster, saveContentPosterUrl, checkComplianceForItems,
+  uploadContentPoster, saveContentPosterUrl, checkComplianceForItems, campaignAssetUrls,
 } from '#/lib/marketing'
 import { getAgentAccessToken } from '#/lib/agent-client'
 import {
@@ -261,15 +261,6 @@ function SuggestButton({ busy, onClick, title }: { busy: boolean; onClick: () =>
 // as the user navigates items within a session.
 const vehicleAssetCache = new Map<string, MediaAsset | null>()
 
-// Every car photo picked for a campaign, the day's own vehicle first. All of
-// them go to the poster generator — a 2-car campaign renders both cars.
-function campaignAssetUrls(camp: CampaignSummary | null | undefined, vehicle?: string): string[] {
-  const assets = (camp?.selected_assets ?? []).filter((a) => a.file_url)
-  return [
-    ...assets.filter((a) => a.vehicle === vehicle),
-    ...assets.filter((a) => a.vehicle !== vehicle),
-  ].map((a) => a.file_url!)
-}
 
 // Errors thrown out of lib/marketing.ts carry raw Supabase/Postgres text (table,
 // constraint and policy names) and FastAPI internals — those used to be rendered

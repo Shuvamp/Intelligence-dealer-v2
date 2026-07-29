@@ -28,6 +28,14 @@ from app.agents.campaign_planning import campaign_planning_agent
 from app.agents.brand_compliance import compliance_agent
 from app.agents.marketing_copilot import copilot_agent
 from app.agents.publishing import publishing_agent
+from app.agents.voice_assistant import (
+    voice_turn_agent,
+    REQUIRED_SLOTS as VOICE_REQUIRED_SLOTS,
+    default_goal as voice_default_goal,
+    derive_campaign_name as voice_derive_campaign_name,
+    is_affirmative as voice_is_affirmative,
+    is_negative as voice_is_negative,
+)
 
 router = APIRouter()
 
@@ -271,6 +279,105 @@ def plan_campaign(request: Request, req: CampaignPlanRequest, auth: AuthContext 
         for i, d in enumerate(days_raw)
     ]
     return CampaignPlanResponse(days=days)
+
+
+# ── Voice Campaign Assistant — conversational slot-filling ──────────────────
+
+class VoiceHistoryTurn(BaseModel):
+    role: str  # "user" | "assistant"
+    text: str
+
+class VoiceSlots(BaseModel):
+    campaign_type: Optional[str] = None
+    vehicles: list[str] = []
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    posting_time: Optional[str] = None
+    goal: Optional[str] = None
+    campaign_name: Optional[str] = None
+    notes: Optional[str] = None
+
+class VoiceTurnRequest(BaseModel):
+    session_id: str
+    utterance: str
+    history: list[VoiceHistoryTurn] = []
+    slots: VoiceSlots = VoiceSlots()
+    today: str  # caller's local YYYY-MM-DD (IST) — needed to resolve relative dates
+    prior_status: Optional[str] = None  # the `status` this client received last turn
+
+class VoiceTurnResponse(BaseModel):
+    reply_text: str
+    slots: VoiceSlots
+    missing_slots: list[str]
+    status: str  # "collecting" | "confirming" | "ready" | "cancelled"
+
+
+@router.post("/voice/turn", response_model=VoiceTurnResponse)
+@limiter.limit("30/minute")
+def voice_turn(request: Request, req: VoiceTurnRequest, auth: AuthContext = Depends(get_current_user)):
+    """One turn of the voice campaign assistant's slot-filling conversation.
+
+    Stateless by design (no server-side session store exists in this codebase,
+    and DuckDB is explicitly non-durable/the wrong tool for this) — the caller
+    resends the full `slots`/`history`/`prior_status` snapshot every turn and
+    this endpoint merges in whatever the latest utterance adds. The
+    collecting/confirming/ready/cancelled transition is decided here in
+    Python, never trusted from the LLM's own opinion of readiness.
+    """
+    prior_slots = req.slots.model_dump()
+
+    if voice_is_negative(req.utterance) and req.prior_status in ("collecting", "confirming"):
+        return VoiceTurnResponse(
+            reply_text="No problem, I've cancelled that.",
+            slots=req.slots,
+            missing_slots=[s for s in VOICE_REQUIRED_SLOTS if not prior_slots.get(s)],
+            status="cancelled",
+        )
+
+    result = voice_turn_agent.invoke({
+        "utterance": req.utterance,
+        "history": [h.model_dump() for h in req.history],
+        "slots": prior_slots,
+        "today": req.today,
+        "extracted": None,
+        "reply_text": None,
+    })
+    extracted: dict = result.get("extracted") or {}
+
+    # Merge — only overwrite a slot when the LLM/fallback actually returned a
+    # non-empty value for it this turn; never let a previously-known slot
+    # regress to null just because this turn's extraction didn't mention it.
+    merged = {**prior_slots}
+    for key, value in extracted.items():
+        if value not in (None, "", []):
+            merged[key] = value
+
+    missing = [s for s in VOICE_REQUIRED_SLOTS if not merged.get(s)]
+
+    if missing:
+        status = "collecting"
+        reply_text = result.get("reply_text") or "Could you tell me more?"
+    elif req.prior_status == "confirming" and voice_is_affirmative(req.utterance):
+        status = "ready"
+        if not merged.get("goal"):
+            merged["goal"] = voice_default_goal(merged.get("campaign_type"))
+        if not merged.get("campaign_name"):
+            merged["campaign_name"] = voice_derive_campaign_name(merged)
+        reply_text = "Great — creating your campaign now."
+    else:
+        status = "confirming"
+        vehicles_str = ", ".join(merged.get("vehicles") or [])
+        reply_text = result.get("reply_text") or (
+            f"Here's what I have: a {merged.get('campaign_type')} for the {vehicles_str}, "
+            f"from {merged.get('start_date')} to {merged.get('end_date')}. Shall I go ahead?"
+        )
+
+    return VoiceTurnResponse(
+        reply_text=reply_text,
+        slots=VoiceSlots(**{k: merged.get(k) for k in VoiceSlots.model_fields}),
+        missing_slots=missing,
+        status=status,
+    )
 
 
 # ── /agents/* endpoints ───────────────────────────────────────────────────────

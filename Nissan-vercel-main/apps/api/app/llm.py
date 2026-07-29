@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+from typing import Literal
 
 import httpx
 
@@ -156,8 +157,16 @@ def llm_text(
     temperature: float = 0.7,
     max_tokens: int = 1024,
     model: str | None = None,  # unused — kept for call-site compatibility
+    provider: Literal["claude", "grok"] | None = None,
 ) -> str | None:
-    """Raw text: Claude → Grok fallback. None if both fail or no key configured."""
+    """Raw text. Default: Claude → Grok fallback. Pass provider= to pin one
+    provider and skip the fallback chain entirely (e.g. a feature that wants
+    Groq regardless of whether ANTHROPIC_API_KEY is configured for others).
+    None if the selected provider(s) fail or no key configured."""
+    if provider == "grok":
+        return _grok(user_prompt, system, temperature, max_tokens)
+    if provider == "claude":
+        return _claude(user_prompt, system, temperature, max_tokens)
     result = _claude(user_prompt, system, temperature, max_tokens)
     if result is None:
         logger.info("[llm] Claude unavailable/failed — trying Grok fallback")
@@ -171,9 +180,11 @@ def llm_json(
     temperature: float = 0.7,
     max_tokens: int = 2048,
     model: str | None = None,  # unused — kept for call-site compatibility
+    provider: Literal["claude", "grok"] | None = None,
 ) -> dict | None:
-    """Parsed JSON: Claude → Grok fallback. Strips ```json fences. None on failure."""
-    text = llm_text(user_prompt, system, temperature, max_tokens)
+    """Parsed JSON. Default: Claude → Grok fallback. See llm_text() for
+    `provider`. Strips ```json fences. None on failure."""
+    text = llm_text(user_prompt, system, temperature, max_tokens, provider=provider)
     if not text:
         return None
     try:

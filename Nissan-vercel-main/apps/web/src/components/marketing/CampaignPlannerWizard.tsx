@@ -11,8 +11,8 @@ import {
 import { generateCampaignPlan, createCampaignFromPlan, getMediaAssets, suggestCampaignDescription } from '#/lib/marketing'
 import type { CampaignGoal, CampaignPlanInput, CampaignPlanResult, CampaignType, MediaAsset, SelectedAsset } from '#/lib/types'
 import { cn } from '#/lib/utils'
-import { getVoiceProvider } from './voiceInput'
-import type { VoiceSession } from './voiceInput'
+import { getVoiceProvider, detectVoiceSupport, DEFAULT_VOICE_LANG } from './voiceInput'
+import type { VoiceSession, VoiceSupport } from './voiceInput'
 import { to12hDisplay, parse12hInput } from './time12h'
 
 // ─── Constants ────────────────────────────────────────────────────────────────
@@ -291,29 +291,6 @@ type VoiceStatus = 'idle' | 'listening' | 'transcribing' | 'success' | 'error' |
 const MAX_VOICE_RETRIES = 2
 const VOICE_RETRY_DELAY_MS = 500
 
-interface VoiceSupport {
-  level: 'full' | 'partial' | 'none'
-  label: string
-}
-
-// Web Speech API availability + per-browser confidence.
-// Chrome/Edge route audio to Google's STT service (full). Safari has webkit
-// SpeechRecognition but flaky (partial). Firefox has none.
-function detectVoiceSupport(): VoiceSupport {
-  if (typeof window === 'undefined') return { level: 'none', label: '' }
-   
-  const w = window as any
-  const hasSR = !!(w.SpeechRecognition || w.webkitSpeechRecognition)
-  if (!hasSR) return { level: 'none', label: 'Not supported' }
-  const ua = navigator.userAgent
-  const isEdge = /Edg\//.test(ua)
-  const isChrome = /Chrome\//.test(ua) && !/Edg\/|OPR\//.test(ua)
-  const isSafari = /Safari\//.test(ua) && !/Chrome\//.test(ua)
-  if (isChrome || isEdge) return { level: 'full', label: 'Supported' }
-  if (isSafari) return { level: 'partial', label: 'Partial support' }
-  return { level: 'full', label: 'Supported' }
-}
-
 export function CampaignPlannerWizard({ open, onOpenChange, defaultValues }: Props) {
   const router = useRouter()
   const [step, setStep] = useState(0)
@@ -417,7 +394,7 @@ export function CampaignPlannerWizard({ open, onOpenChange, defaultValues }: Pro
     voiceSpeechEndRef.current = 0
 
     voiceSessionRef.current = provider.start(
-      { lang: 'en-US' },
+      { lang: DEFAULT_VOICE_LANG },
       {
         onStart: () => console.debug('[voice] recognition started'),
         onAudioStart: () => {
