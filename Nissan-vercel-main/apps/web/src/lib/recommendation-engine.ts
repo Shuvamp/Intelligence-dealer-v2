@@ -3,19 +3,7 @@
  * See docs/planner/06_RECOMMENDATION_ENGINE.md.
  */
 import { createServerFn } from '@tanstack/react-start'
-import { getSupabaseServerClient } from './supabase.server'
-
-const AGENT_BASE = (import.meta.env.VITE_AGENT_API_URL as string | undefined) ?? 'http://localhost:8000'
-
-async function tenantId(supabase: ReturnType<typeof getSupabaseServerClient>) {
-  const {
-    data: { user },
-  } = await supabase.auth.getUser()
-  if (!user) throw new Error('Not authenticated')
-  const { data } = await supabase.from('users').select('tenant_id').eq('id', user.id).single()
-  if (!data?.tenant_id) throw new Error('User has no tenant')
-  return data.tenant_id as string
-}
+import { agentFetchJson } from './agent-client'
 
 export type Severity = 'Critical' | 'High' | 'Medium' | 'Low'
 export type Priority = 'high' | 'medium' | 'low'
@@ -84,42 +72,32 @@ export interface ReportResult {
 export const createReport = createServerFn({ method: 'POST' })
   .validator((d: { extraction_id: string }) => d)
   .handler(async ({ data }): Promise<ReportResult> => {
-    const supabase = getSupabaseServerClient()
-    const tenant_id = await tenantId(supabase)
-
-    const res = await fetch(`${AGENT_BASE}/recommendation-engine/reports`, {
+    return agentFetchJson<ReportResult>('/recommendation-engine/reports', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ tenant_id, extraction_id: data.extraction_id }),
+      body: JSON.stringify({ extraction_id: data.extraction_id }),
     })
-    if (!res.ok) {
-      const err = (await res.json().catch(() => ({ detail: 'Failed to generate recommendation report' }))) as { detail?: string }
-      throw new Error(typeof err.detail === 'string' ? err.detail : 'Failed to generate recommendation report')
-    }
-    return res.json() as Promise<ReportResult>
   })
 
 export const getReport = createServerFn({ method: 'GET' })
   .validator((d: { report_id: string }) => d)
   .handler(async ({ data }): Promise<ReportResult | null> => {
-    const supabase = getSupabaseServerClient()
-    const tenant_id = await tenantId(supabase)
-
-    const res = await fetch(`${AGENT_BASE}/recommendation-engine/reports/${data.report_id}?tenant_id=${tenant_id}`)
-    if (!res.ok) return null
-    return res.json() as Promise<ReportResult>
+    try {
+      return await agentFetchJson<ReportResult>(`/recommendation-engine/reports/${data.report_id}`)
+    } catch {
+      return null
+    }
   })
 
 export const listReports = createServerFn({ method: 'GET' })
   .validator((d: { context_id?: string; extraction_id?: string; limit?: number } | undefined) => d ?? {})
   .handler(async ({ data }): Promise<Array<ReportResult>> => {
-    const supabase = getSupabaseServerClient()
-    const tenant_id = await tenantId(supabase)
-
-    const params = new URLSearchParams({ tenant_id, limit: String(data.limit ?? 20) })
+    const params = new URLSearchParams({ limit: String(data.limit ?? 20) })
     if (data.context_id) params.set('context_id', data.context_id)
     if (data.extraction_id) params.set('extraction_id', data.extraction_id)
-    const res = await fetch(`${AGENT_BASE}/recommendation-engine/reports?${params}`)
-    if (!res.ok) return []
-    return res.json() as Promise<Array<ReportResult>>
+    try {
+      return await agentFetchJson<Array<ReportResult>>(`/recommendation-engine/reports?${params}`)
+    } catch {
+      return []
+    }
   })

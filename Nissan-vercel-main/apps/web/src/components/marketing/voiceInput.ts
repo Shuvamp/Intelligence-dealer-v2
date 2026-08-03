@@ -11,9 +11,9 @@
 //   2. Register it in getVoiceProvider().
 //   3. Flip the default id (or expose a setting). UI code stays unchanged.
 
-export type VoiceProviderId = 'browser' | 'whisper' | 'azure' | 'google'
+type VoiceProviderId = 'browser' | 'whisper' | 'azure' | 'google'
 
-export interface VoiceCallbacks {
+interface VoiceCallbacks {
   /** Recognition object created, before audio. */
   onStart?: () => void
   /** Microphone audio capture began. */
@@ -32,7 +32,7 @@ export interface VoiceCallbacks {
   onEnd?: () => void
 }
 
-export interface VoiceStartOptions {
+interface VoiceStartOptions {
   lang?: string
 }
 
@@ -40,7 +40,7 @@ export interface VoiceSession {
   stop: () => void
 }
 
-export interface VoiceProvider {
+interface VoiceProvider {
   id: VoiceProviderId
   /** True if this provider can run in the current environment. */
   isSupported: () => boolean
@@ -52,7 +52,7 @@ export interface VoiceProvider {
 
 function getSpeechRecognitionCtor(): (new () => any) | null {
   if (typeof window === 'undefined') return null
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+   
   const w = window as any
   return w.SpeechRecognition || w.webkitSpeechRecognition || null
 }
@@ -81,8 +81,8 @@ const browserVoiceProvider: VoiceProvider = {
       let interim = ''
       let final = ''
       for (let i = e.resultIndex; i < e.results.length; i++) {
-        const result = e.results[i]!
-        const text = result[0]!.transcript
+        const result = e.results[i]
+        const text = result[0].transcript
         if (result.isFinal) final += (final ? ' ' : '') + text.trim()
         else interim += text
       }
@@ -94,8 +94,17 @@ const browserVoiceProvider: VoiceProvider = {
     recognition.onerror = (e: SpeechRecognitionErrorEvent) => cb.onError?.(e.error)
     recognition.onend = () => cb.onEnd?.()
 
-    recognition.start()
-    cb.onStart?.()
+    // start() throws InvalidStateError if the recognizer is already running (a
+    // fast double-tap on the mic). stop() was guarded; start() wasn't, so the
+    // second call took down the caller. Report it like any other voice error and
+    // don't fire onStart, since nothing new actually started.
+    try {
+      recognition.start()
+      cb.onStart?.()
+    } catch (e) {
+      cb.onError?.(e instanceof Error ? e.name : 'start-failed')
+      return { stop: () => {} }
+    }
 
     return {
       stop: () => {

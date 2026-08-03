@@ -1,12 +1,9 @@
 import { createServerFn } from '@tanstack/react-start'
 import { getSupabaseServerClient } from './supabase.server'
+import { agentFetch } from './agent-client'
 import type {
   CopilotCitation, CopilotConversation, CopilotMessage, CopilotThread, DailyBriefing,
 } from './types'
-
-const FASTAPI_URL = (
-  (typeof process !== 'undefined' && process.env['FASTAPI_URL']) || 'http://localhost:8000'
-).replace(/\/$/, '')
 
 async function authCtx(supabase: ReturnType<typeof getSupabaseServerClient>) {
   const {
@@ -228,7 +225,7 @@ export const sendMessage = createServerFn({ method: 'POST' })
           : '',
       ].filter(Boolean).join('\n')
 
-      const res = await fetch(`${FASTAPI_URL}/marketing/copilot/ask`, {
+      const res = await agentFetch('/marketing/copilot/ask', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

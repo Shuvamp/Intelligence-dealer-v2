@@ -9,6 +9,7 @@ import {
 import { toast } from 'sonner'
 import { getLead, getSalesTeam, updateLeadStage, assignLead } from '#/lib/leads'
 import { runFollowup, type FollowupResult } from '#/lib/followup'
+import { getAgentAccessToken } from '#/lib/agent-client'
 import { sendWhatsAppMessage, type WhatsAppSendResult } from '#/lib/whatsapp'
 import { runRescore } from '#/lib/rescore'
 import { Panel, PanelHeader, initials, timeAgo, formatIN } from '#/components/ui/kit'
@@ -17,7 +18,8 @@ import {
   ScoreBadge, StageBadge, SourceTag, SOURCE_META, STAGE_META, formatMoney,
 } from '#/components/leads/lead-ui'
 import { ActivityDrawer } from '#/components/leads/ActivityDrawer'
-import { MessagesPanel, ScoreHistoryPanel } from '#/components/leads/DetailSections'
+import { MessagesPanel, ScoreHistoryPanel, CallIntelligence, TasksPanel } from '#/components/leads/DetailSections'
+import { CLOSED_STAGES } from '#/lib/types'
 import type { LeadDetail, LeadStage, SalesMember, Lead } from '#/lib/types'
 
 export const Route = createFileRoute('/_authed/leads/$leadId')({
@@ -146,6 +148,7 @@ function LeadDetailPage() {
               draftMessage={whatsAppDraft}
             />
             <MessagesPanel detail={detail} />
+            <CallIntelligence leadId={lead.id} />
           </div>
 
           {/* Right — at-a-glance sidebar: profile, scoring, next action, ownership, activity */}
@@ -155,6 +158,7 @@ function LeadDetailPage() {
             <ScoringBreakdown lead={lead} />
             <AIReasoning lead={lead} />
             <RescoreButton leadId={lead.id} />
+            <TasksPanel detail={detail} />
             <ScoreHistoryPanel scoreHistory={detail.score_history ?? []} />
           </div>
         </div>
@@ -447,7 +451,7 @@ function FollowupCard({
     }
   }
 
-  function run() {
+  async function run() {
     if (running) return
     setRunning(true)
     setResult(null)
@@ -459,7 +463,12 @@ function FollowupCard({
     let settled = false
     let es: EventSource
     try {
-      es = new EventSource(`${apiUrl}/followup/${leadId}/stream`)
+      // EventSource can't set a custom Authorization header — the token has
+      // to travel as a query param instead (app/auth.py's get_current_user
+      // accepts either). Falls through to the POST-based server fn below if
+      // the session can't be resolved (e.g. mid-navigation).
+      const token = await getAgentAccessToken()
+      es = new EventSource(`${apiUrl}/followup/${leadId}/stream?access_token=${encodeURIComponent(token)}`)
     } catch {
       void runViaServerFn()
       return
@@ -1013,8 +1022,11 @@ function StageStepper({
 }) {
   const router = useRouter()
   const [pendingStage, setPendingStage] = useState<LeadStage | null>(null)
-  // 'won' kept for legacy rows that haven't moved to booked/delivered yet.
-  const terminal = lead.stage === 'delivered' || lead.stage === 'won' || lead.stage === 'lost'
+  // Single shared source of truth (#/lib/types) — this used to hardcode its
+  // own list that disagreed with CLOSED_STAGES on whether 'booked' counts as
+  // terminal (it didn't here, but did everywhere else that reads
+  // CLOSED_STAGES: leads.ts, queries.ts, intelligence.ts, reports.ts).
+  const terminal = CLOSED_STAGES.has(lead.stage)
 
   async function move(stage: LeadStage) {
     if (stage === lead.stage || pendingStage) return

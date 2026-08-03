@@ -193,7 +193,7 @@ export interface LeadBoard {
 
 // ---- Phase 2 detail-view sections: Messages / Tasks / Documents ----
 // Call History has no table of its own — it's lead_events filtered to type
-// === 'call' (see CallHistory in CustomerLeadStatus.tsx / leads.$leadId.tsx).
+// === 'call' (see CallHistory in components/leads/DetailSections.tsx).
 
 export type LeadMessageChannel = 'whatsapp' | 'sms' | 'email' | 'call_note'
 export type LeadMessageDirection = 'inbound' | 'outbound'
@@ -576,7 +576,7 @@ export interface MediaAsset {
   created_at: string
   campaign_selected?: boolean | null      // picked for the campaign planner
   campaign_selected_at?: string | null     // pick order (top-left logo first)
-  deleted_at?: string | null               // set = in Trash, null = live
+  deleted_at?: string | null               // soft-delete marker for Media Library trash (migration 0056)
 }
 
 export interface SelectedAsset {
@@ -649,30 +649,6 @@ export interface PublishNotification {
   posted: Array<string>                                     // channels that succeeded
   failed: Array<{ channel: string; message: string | null }>
   missing: Array<{ channel: string; message: string | null }> // connected but not published to
-}
-
-// ---- Reports ----
-
-export interface ReportsData {
-  sales: {
-    totalLeads: number
-    won: number
-    lost: number
-    conversionRate: number // %
-    pipelineValue: number
-    wonValue: number
-  }
-  sources: Array<{ source: LeadSource; count: number; won: number; conversionRate: number }>
-  campaigns: Array<{ name: string; leads: number; conversionRate: number; costPerLead: number; spend: number }>
-  team: Array<{
-    name: string
-    role: UserRole | null
-    total: number
-    won: number
-    hot: number
-    conversionRate: number
-    pipelineValue: number
-  }>
 }
 
 // ---- Subscription / account ----

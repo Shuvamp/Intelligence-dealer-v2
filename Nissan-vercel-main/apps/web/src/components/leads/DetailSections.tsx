@@ -10,6 +10,7 @@ import {
   getLeadCalls, analyzeCall, uploadCallRecording,
   type LeadCall, type CallStatus,
 } from '#/lib/calls'
+import { getAgentAccessToken } from '#/lib/agent-client'
 import { cn } from '#/lib/utils'
 import type { LeadDetail, ScoreHistoryEntry } from '#/lib/types'
 
@@ -157,7 +158,8 @@ export function CallIntelligence({ leadId }: { leadId: string }) {
     setUploading(true)
     setError(null)
     try {
-      await uploadCallRecording(leadId, file)
+      const accessToken = await getAgentAccessToken()
+      await uploadCallRecording(accessToken, leadId, file)
       setNonce((n) => n + 1)
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Upload failed'

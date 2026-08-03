@@ -10,6 +10,7 @@ import {
 import type {
   AnalyticsKpis, AnalyticsCampaignRow, AnalyticsActivityItem, MarketingAnalytics,
 } from '#/lib/marketing'
+import { channelLabel } from '#/lib/channels'
 
 const fmt = (n: number) => n.toLocaleString('en-IN')
 const compact = (n: number) =>
@@ -17,9 +18,6 @@ const compact = (n: number) =>
 const SORT_LABEL: Record<'reach' | 'impressions' | 'engagement' | 'leads', string> = {
   reach: 'Reach', impressions: 'Impressions', engagement: 'Engagement', leads: 'Leads',
 }
-const channelLabel = (c: string) =>
-  ({ instagram: 'Instagram', facebook: 'Facebook', linkedin: 'LinkedIn', google_business: 'Google Business', whatsapp: 'WhatsApp', x: 'X' } as Record<string, string>)[c]
-  ?? c.charAt(0).toUpperCase() + c.slice(1)
 
 // ── KPI cards ────────────────────────────────────────────────────────────────
 function Kpi({

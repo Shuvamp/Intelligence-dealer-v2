@@ -10,8 +10,18 @@ from dotenv import load_dotenv
 # makes env loading independent of the working directory.
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
+# "development" (default) | "production" — gates the WhatsApp webhook
+# fail-closed check in main.py (see _check_whatsapp_webhook_secret).
+ENV: str = os.getenv("ENV", "development")
+
 SUPABASE_URL: str = os.getenv("SUPABASE_URL", "")
 SUPABASE_SERVICE_KEY: str = os.getenv("SUPABASE_SERVICE_KEY", "")
+# Public/anon key + JWT signing secret — used to build per-request, RLS-respecting
+# Supabase clients from the caller's own JWT (see app/auth.py, app/supabase_client.py).
+# Never used for privileged access; SUPABASE_SERVICE_KEY remains the only key that
+# bypasses RLS, and its use is now restricted to explicitly-justified call sites.
+SUPABASE_ANON_KEY: str = os.getenv("SUPABASE_ANON_KEY", "")
+SUPABASE_JWT_SECRET: str = os.getenv("SUPABASE_JWT_SECRET", "")
 SUPABASE_POSTERS_BUCKET: str = os.getenv("SUPABASE_POSTERS_BUCKET", "posters")
 SUPABASE_VIDEOS_BUCKET: str = os.getenv("SUPABASE_VIDEOS_BUCKET", "videos")
 CALENDARIFIC_API_KEY: str = os.getenv("CALENDARIFIC_API_KEY", "")
@@ -45,6 +55,11 @@ FACEBOOK_PAGE_REDIRECT_URI: str = os.getenv(
     "FACEBOOK_PAGE_REDIRECT_URI", "http://localhost:8000/api/facebook/callback"
 )
 FRONTEND_URL: str = os.getenv("FRONTEND_URL", "http://localhost:5173")
+# Comma-separated CORS allow-list. Falls back to FRONTEND_URL alone if unset —
+# never falls back to "*". See main.py's CORSMiddleware setup.
+ALLOWED_ORIGINS: list[str] = [
+    o.strip() for o in os.getenv("ALLOWED_ORIGINS", "").split(",") if o.strip()
+] or [FRONTEND_URL]
 META_API_VERSION: str = os.getenv("META_API_VERSION", "v20.0")
 # This server's own publicly-reachable base URL. Needed because Instagram's
 # Graph API /media endpoint fetches the image server-side from a URL — it

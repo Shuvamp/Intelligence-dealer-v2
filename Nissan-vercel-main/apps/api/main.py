@@ -10,11 +10,14 @@ from pathlib import Path
 from typing import AsyncIterator
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request, UploadFile, File, Form
+from fastapi import Depends, FastAPI, HTTPException, Request, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse, FileResponse
 from pydantic import BaseModel
 from dotenv import load_dotenv
+from slowapi import _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from slowapi.middleware import SlowAPIMiddleware
 
 # Load apps/api/.env BEFORE any agents/app import below — several of those
 # modules read env vars (SUPABASE_URL etc.) at module import time, so .env
@@ -50,8 +53,9 @@ from agents.events import bus, DomainEvent, EventType  # Phase 7 — event bus
 
 from app.routers import marketing, instagram, auth, linkedin, youtube, facebook, channels, publish, context_planner, website_extraction, company_summary, seo_agent, aeo_agent, recommendation_engine, report_generator, marketing_strategy, marketing_budget_planner, whatsapp_channel, assignments
 from app.routers import db as db_router
-from app.config import SUPABASE_POSTERS_BUCKET
-from app import storage
+from app.auth import AuthContext, get_current_user
+from app.config import ALLOWED_ORIGINS, ENV
+from app.rate_limit import limiter
 
 # GROQ_API_KEY (and the rest of apps/api/.env) is read ONCE at import time above.
 # uvicorn --reload only watches .py files, so after editing .env you must
@@ -62,15 +66,34 @@ logger = logging.getLogger(__name__)
 app = FastAPI(title="ADIP API", version="0.1.0")
 
 # Allow the web app to call the agent API directly from the browser — needed
-# for the EventSource follow-up stream (GET /followup/{id}/stream).
+# for the EventSource follow-up stream (GET /followup/{id}/stream) and direct
+# multipart uploads (call recordings, YouTube publish, poster/video uploads).
+# ALLOWED_ORIGINS (comma-separated) never falls back to "*" — see app/config.py.
 app.add_middleware(
     CORSMiddleware,
-    # Allow all origins in development — FastAPI is only reachable from localhost
-    # anyway. This unblocks call uploads (browser → :8000) from any dev port.
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Rate limiting — keyed per-user (rate_limit_key, app/auth.py) where a bearer
+# token is present, else per-IP for the few unauthenticated endpoints
+# (/intake/leads, OAuth callbacks). 100/minute default is generous for normal
+# usage; the handful of expensive LLM/image-gen endpoints (poster/banner,
+# content generation, etc.) set their own tighter @limiter.limit(...) in
+# app/routers/marketing.py.
+#
+# In-memory storage (no Redis configured): correct for a single-process
+# deploy; under `uvicorn --workers N`, each worker keeps its own independent
+# counter, so real limits are effectively ~N× looser than configured. Fine
+# for now (matches the existing `--workers 2` setup's other known
+# per-worker-state limitations, e.g. the SSE broadcast set) — revisit with a
+# shared Redis-backed limiter if that becomes a real problem.
+# (limiter itself lives in app/rate_limit.py — see that module's docstring
+# for why, and to add @limiter.limit(...) on other routers.)
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+app.add_middleware(SlowAPIMiddleware)
 
 # Marketing module routers
 app.include_router(marketing.router, prefix="/marketing", tags=["marketing"])
@@ -102,6 +125,15 @@ SUPABASE_KEY = os.getenv("SUPABASE_SERVICE_KEY")
 # Tenant/location intake writes leads under. Must exist in the hosted DB (FK).
 # Overridable via env so each deploy targets its own tenant; the seed IDs are
 # the local-seed fallback only.
+#
+# Accepted limitation (2026 security hardening pass): /intake/leads is the
+# public, unauthenticated website lead-capture form — there is no session to
+# derive a verified tenant_id from, and the request body carries no
+# client-supplied tenant_id to trust or distrust either. This single-tenant
+# env-var default was deliberately kept as-is rather than building new public
+# per-tenant form-key infrastructure, since the current deploy topology is one
+# backend instance per dealer. Revisit only if a single instance needs to
+# serve multiple dealers' public forms.
 ABC_TENANT_ID = os.getenv("INTAKE_TENANT_ID", "11111111-1111-1111-1111-111111111111")
 LOC_VEL_ID = os.getenv("INTAKE_LOCATION_ID", "aaaaaaaa-0000-0000-0000-000000000001")
 
@@ -115,7 +147,29 @@ def _sb_headers() -> dict:
     }
 
 
-# Stages that still count as an executive's open workload (won/lost are closed).
+async def _require_lead_tenant(lead_id: str, auth: AuthContext) -> None:
+    """Interim IDOR fix: reject before any agent work starts if the lead
+    doesn't belong to the caller's tenant. The deeper fix — threading
+    auth.token through the agent data layers so RLS itself enforces this —
+    is tracked separately; those layers still read via the service key today
+    and do not filter by tenant_id on their own. 404, not 403, so a
+    wrong-tenant caller can't distinguish "doesn't exist" from "not yours"."""
+    async with httpx.AsyncClient(base_url=SUPABASE_URL, timeout=15) as c:
+        r = await c.get(
+            "/rest/v1/leads",
+            headers=_sb_headers(),
+            params={"id": f"eq.{lead_id}", "select": "tenant_id"},
+        )
+        r.raise_for_status()
+        rows = r.json()
+    if not rows or rows[0].get("tenant_id") != auth.tenant_id:
+        raise HTTPException(status_code=404, detail="Lead not found")
+
+
+# Stages that still count as an executive's open workload. The closed set
+# (booked, delivered, won, lost — all excluded here) matches the web side's
+# CLOSED_STAGES (apps/web/src/lib/types.ts) — keep the two in sync; they were
+# previously found diverging on whether booked/delivered count as terminal.
 _OPEN_STAGES = "(new,contacted,qualified,test_drive,quotation,negotiation)"
 
 
@@ -174,8 +228,15 @@ async def _resolve_assignee(client, tenant_id: str, assignment: dict) -> dict:
 _sse_clients: set[asyncio.Queue] = set()
 
 
+# All broadcasts below are consumed by the frontend's plain `es.onmessage`
+# handlers (leads.index.tsx, dashboard.tsx, leads.$leadId.tsx), which only fire
+# for the default SSE "message" event — a custom `event: <name>` line makes the
+# browser dispatch a same-named event type instead, which onmessage never sees.
+# So these are sent as plain `data: {...}` with the discriminator folded into
+# the JSON payload's own "type" field, which is what every consumer actually
+# switches on.
 def _broadcast_lead(lead_data: dict) -> None:
-    msg = f"event: new_lead\ndata: {json.dumps(lead_data)}\n\n"
+    msg = f"data: {json.dumps({'type': 'new_lead', **lead_data})}\n\n"
     dead: set[asyncio.Queue] = set()
     for q in _sse_clients:
         try:
@@ -185,11 +246,8 @@ def _broadcast_lead(lead_data: dict) -> None:
     _sse_clients.difference_update(dead)
 
 
-# Lead Board UI (Phase 2) — mirrors _broadcast_lead's pattern for stage moves.
-# This FastAPI endpoint exists for parity/consistency, not because anything
-# calls it yet in the current local-dev wiring.
 def _broadcast_stage_change(data: dict) -> None:
-    msg = f"event: stage_change\ndata: {json.dumps(data)}\n\n"
+    msg = f"data: {json.dumps({'type': 'stage_change', **data})}\n\n"
     dead: set[asyncio.Queue] = set()
     for q in _sse_clients:
         try:
@@ -203,9 +261,11 @@ def _broadcast_stage_change(data: dict) -> None:
 # decision is made AND persisted inside this same request (unlike
 # stage_change, whose write happens in apps/web), so no separate
 # broadcast-only endpoint is needed — POST /workflow/{lead_id} below calls
-# this directly after running the agent.
+# this directly after running the agent. No frontend consumer currently reads
+# "workflow_action" events, but this is fixed to the same wire format as the
+# others so a future one isn't quietly broken from day one.
 def _broadcast_workflow_action(data: dict) -> None:
-    msg = f"event: workflow_action\ndata: {json.dumps(data)}\n\n"
+    msg = f"data: {json.dumps({'type': 'workflow_action', **data})}\n\n"
     dead: set[asyncio.Queue] = set()
     for q in _sse_clients:
         try:
@@ -497,15 +557,16 @@ def health():
 
 
 @app.post("/followup/{lead_id}")
-async def followup(lead_id: str):
+async def followup(lead_id: str, auth: AuthContext = Depends(get_current_user)):
     """Run the Follow-up Agent for a lead: decide the next best action, draft an
     outreach message, log an NBA event on the lead, and notify the assignee.
     Used by the Leads UI 'Generate follow-up' button."""
+    await _require_lead_tenant(lead_id, auth)
     execution_id = str(uuid.uuid4())
     try:
         result = await run_followup_agent(
             lead_id=lead_id,
-            tenant_id=ABC_TENANT_ID,
+            tenant_id=auth.tenant_id,
             execution_id=execution_id,
             trigger_source="manual",
         )
@@ -538,16 +599,17 @@ def _followup_response(lead_id: str, result: dict) -> dict:
 
 
 @app.post("/workflow/{lead_id}")
-async def workflow(lead_id: str, body: WorkflowRequest = WorkflowRequest()):
+async def workflow(lead_id: str, body: WorkflowRequest = WorkflowRequest(), auth: AuthContext = Depends(get_current_user)):
     """Run the Workflow Agent for a lead: decide the next action(s) from its
     score/classification/history, persist a workflow_actions record + a
     lead_tasks row per action + a timeline entry, and escalate to a manager
     if hot. Auto-triggered after intake; also callable on demand."""
+    await _require_lead_tenant(lead_id, auth)
     execution_id = str(uuid.uuid4())
     try:
         result = await run_workflow_agent(
             lead_id=lead_id,
-            tenant_id=ABC_TENANT_ID,
+            tenant_id=auth.tenant_id,
             execution_id=execution_id,
             trigger_source=body.trigger_source,
         )
@@ -583,10 +645,11 @@ async def workflow(lead_id: str, body: WorkflowRequest = WorkflowRequest()):
 
 
 @app.get("/followup/{lead_id}/stream")
-async def followup_stream(lead_id: str):
+async def followup_stream(lead_id: str, auth: AuthContext = Depends(get_current_user)):
     """SSE variant of POST /followup: emits a `node` event as each LangGraph node
     finishes (real backend timing), then a final `result` event with the full
     payload. Consumed by the Leads UI 'Generate follow-up' button via EventSource."""
+    await _require_lead_tenant(lead_id, auth)
     execution_id = str(uuid.uuid4())
 
     async def gen() -> AsyncIterator[str]:
@@ -595,7 +658,7 @@ async def followup_stream(lead_id: str):
         try:
             async for kind, node_name, state in stream_followup_agent(
                 lead_id=lead_id,
-                tenant_id=ABC_TENANT_ID,
+                tenant_id=auth.tenant_id,
                 execution_id=execution_id,
                 trigger_source="manual",
             ):
@@ -845,6 +908,9 @@ async def intake_lead(body: IntakeLeadRequest):
             )
 
     # broadcast SSE event to connected dashboard clients
+    # "lead" is nested because that's the shape leads.index.tsx/dashboard.tsx
+    # actually read (payload.lead.customer_name etc.) — the flat fields are
+    # kept alongside for any other consumer.
     _broadcast_lead(
         {
             "id": lead_id,
@@ -859,6 +925,12 @@ async def intake_lead(body: IntakeLeadRequest):
             "contact_medium": normalized.get("contact_medium"),
             "test_drive_required": normalized.get("test_drive_required"),
             "created_at": now,
+            "lead": {
+                "customer_name": normalized["name"],
+                "vehicle_interest": normalized.get("vehicle"),
+                "scored_by": scored_by,
+                "score_notice": score_notice,
+            },
         }
     )
 
@@ -931,9 +1003,17 @@ class StageChangeEvent(BaseModel):
 
 
 @app.post("/events/stage-change")
-async def stage_change_event(body: StageChangeEvent):
+async def stage_change_event(body: StageChangeEvent, auth: AuthContext = Depends(get_current_user)):
     """Broadcast-only — see _broadcast_stage_change. The DB write itself
-    happens elsewhere (apps/web's updateLeadStage, direct to Supabase)."""
+    happens elsewhere (apps/web's updateLeadStage, direct to Supabase).
+    Auth here only proves the caller is a real logged-in user of SOME
+    tenant — it does not scope the broadcast itself. _sse_clients is a
+    single global set with no per-tenant partitioning, so every connected
+    browser across every tenant receives every broadcast regardless of this
+    check. That's a separate, larger fix (tenant-scoped SSE channels) than
+    this pass covers; this only closes the "anyone, logged in or not, can
+    POST an arbitrary fake stage-change toast to every open tab" hole."""
+    await _require_lead_tenant(body.lead_id, auth)
     _broadcast_stage_change({**body.model_dump(), "changed_at": datetime.now(timezone.utc).isoformat()})
     return {"ok": True}
 
@@ -948,7 +1028,34 @@ async def stage_change_event(body: StageChangeEvent):
 # the status update we forward it to the /events/whatsapp-status endpoint
 # which then broadcasts to connected SSE clients (Phase 2 pattern).
 def _broadcast_whatsapp_status(data: dict) -> None:
-    msg = f"event: whatsapp_status\ndata: {json.dumps(data)}\n\n"
+    msg = f"data: {json.dumps({'type': 'whatsapp_status', **data})}\n\n"
+    dead: set[asyncio.Queue] = set()
+    for q in _sse_clients:
+        try:
+            q.put_nowait(msg)
+        except asyncio.QueueFull:
+            dead.add(q)
+    _sse_clients.difference_update(dead)
+
+
+# whatsapp_inbound / rescore_complete are consumed by the frontend's plain
+# `es.onmessage` handlers (leads.$leadId.tsx), which only fire for the default
+# SSE "message" event — so unlike the helpers above these are sent WITHOUT a
+# custom `event:` line; the payload's own "type" field is what the client
+# switches on.
+def _broadcast_whatsapp_inbound(data: dict) -> None:
+    msg = f"data: {json.dumps(data)}\n\n"
+    dead: set[asyncio.Queue] = set()
+    for q in _sse_clients:
+        try:
+            q.put_nowait(msg)
+        except asyncio.QueueFull:
+            dead.add(q)
+    _sse_clients.difference_update(dead)
+
+
+def _broadcast_rescore_complete(data: dict) -> None:
+    msg = f"data: {json.dumps(data)}\n\n"
     dead: set[asyncio.Queue] = set()
     for q in _sse_clients:
         try:
@@ -961,6 +1068,22 @@ def _broadcast_whatsapp_status(data: dict) -> None:
 _whatsapp_data = WhatsAppData()
 
 WHATSAPP_WEBHOOK_VERIFY_TOKEN = os.getenv("WHATSAPP_WEBHOOK_VERIFY_TOKEN", "")
+
+
+@app.on_event("startup")
+async def _check_whatsapp_webhook_secret() -> None:
+    """MetaWhatsAppProvider.verify_signature() correctly skips HMAC
+    verification when WHATSAPP_APP_SECRET is unset — necessary for local dev
+    without real Meta credentials — but that same silent skip would let an
+    unsigned request through in production if the secret was ever forgotten
+    at deploy time. Fail loudly at startup instead of relying on a per-request
+    warning log to be noticed."""
+    if ENV != "development" and not os.getenv("WHATSAPP_APP_SECRET"):
+        raise RuntimeError(
+            "WHATSAPP_APP_SECRET is not set with ENV=%r. The webhook would silently "
+            "accept unsigned requests — refusing to start. Set WHATSAPP_APP_SECRET, "
+            "or ENV=development if this is intentionally a non-prod deploy." % ENV
+        )
 
 # ── Call Intelligence (Phase 5) ──────────────────────────────────────────────
 _call_data = CallData()
@@ -980,14 +1103,15 @@ class WhatsAppSendRequest(BaseModel):
 
 
 @app.post("/whatsapp/send/{lead_id}")
-async def whatsapp_send(lead_id: str, body: WhatsAppSendRequest):
+async def whatsapp_send(lead_id: str, body: WhatsAppSendRequest, auth: AuthContext = Depends(get_current_user)):
     """Run the WhatsApp Agent for a lead: validate the rep's message, call the
     provider (Meta or Mock), persist to lead_messages + message_delivery_logs,
     and return the wamid and provider used. Called by the 'Send via WhatsApp'
     button on the lead detail drawer."""
+    await _require_lead_tenant(lead_id, auth)
     result = await run_whatsapp_agent(
         lead_id=lead_id,
-        tenant_id=ABC_TENANT_ID,
+        tenant_id=auth.tenant_id,
         message_text=body.message,
         attachment_id=body.attachment_id,
         media_url=body.media_url,
@@ -1138,23 +1262,23 @@ async def _handle_inbound_message(event: dict, now: str) -> None:
     ))
 
     # Notify the browser in real time — rep sees a pop-up and the Outreach Log reloads.
-    try:
-        async with httpx.AsyncClient(base_url=SUPABASE_URL, timeout=5) as c:
-            await c.post("/events/whatsapp-inbound", json={
-                "type": "whatsapp_inbound",
-                "lead_id": lead["id"],
-                "customer_name": lead.get("customer_name", "Customer"),
-                "body_preview": body_text[:120],
-            }, headers=_sb_headers())
-    except Exception:
-        logger.warning("Failed to broadcast whatsapp-inbound event to shim")
+    _broadcast_whatsapp_inbound({
+        "type": "whatsapp_inbound",
+        "lead_id": lead["id"],
+        "customer_name": lead.get("customer_name", "Customer"),
+        "body_preview": body_text[:120],
+    })
 
 
 # ---------------------------------------------------------------------------
 # Call Intelligence Agent (Phase 5) — upload → transcribe → analyse → hand off
 # ---------------------------------------------------------------------------
 @app.post("/calls/upload")
-async def calls_upload(lead_id: str = Form(...), audio_file: UploadFile = File(...)):
+async def calls_upload(
+    lead_id: str = Form(...),
+    audio_file: UploadFile = File(...),
+    auth: AuthContext = Depends(get_current_user),
+):
     """Accept a call recording (mp3/wav/m4a), store it on disk, create a
     call_recordings row, and kick off async processing. Returns immediately —
     transcription/analysis run in the background (status polled via GET)."""
@@ -1169,9 +1293,9 @@ async def calls_upload(lead_id: str = Form(...), audio_file: UploadFile = File(.
         raise HTTPException(status_code=413, detail=f"File exceeds {_MAX_AUDIO_BYTES // (1024 * 1024)} MB limit")
 
     lead = await _call_data.get_lead(lead_id)
-    if not lead:
+    if not lead or lead.get("tenant_id") != auth.tenant_id:
         raise HTTPException(status_code=404, detail=f"Lead {lead_id} not found")
-    tenant_id = lead.get("tenant_id") or ABC_TENANT_ID
+    tenant_id = auth.tenant_id
 
     call_id = str(uuid.uuid4())
     dest_dir = os.path.join(CALL_UPLOAD_DIR, tenant_id, lead_id)
@@ -1224,18 +1348,21 @@ async def whatsapp_upload(file: UploadFile = File(...)):
 
 
 @app.post("/calls/{call_id}/analyze")
-async def calls_analyze(call_id: str):
+async def calls_analyze(call_id: str, auth: AuthContext = Depends(get_current_user)):
     """Manual retry — re-run transcribe → extract → persist for a recording
     (idempotent: call_analysis is keyed by call_id, so it updates in place)."""
     recording = await _call_data.get_recording(call_id)
-    if not recording:
+    if not recording or recording.get("tenant_id") != auth.tenant_id:
         raise HTTPException(status_code=404, detail=f"Call {call_id} not found")
     asyncio.create_task(process_call(call_id))
     return {"call_id": call_id, "status": "processing"}
 
 
 @app.get("/calls/{call_id}")
-async def calls_get(call_id: str):
+async def calls_get(call_id: str, auth: AuthContext = Depends(get_current_user)):
+    recording = await _call_data.get_recording(call_id)
+    if not recording or recording.get("tenant_id") != auth.tenant_id:
+        raise HTTPException(status_code=404, detail=f"Call {call_id} not found")
     detail = await get_call_detail(call_id)
     if not detail:
         raise HTTPException(status_code=404, detail=f"Call {call_id} not found")
@@ -1243,16 +1370,17 @@ async def calls_get(call_id: str):
 
 
 @app.get("/calls/{call_id}/audio")
-async def calls_audio(call_id: str):
+async def calls_audio(call_id: str, auth: AuthContext = Depends(get_current_user)):
     recording = await _call_data.get_recording(call_id)
     path = (recording or {}).get("recording_url")
-    if not recording or not path or not os.path.isfile(path):
+    if not recording or recording.get("tenant_id") != auth.tenant_id or not path or not os.path.isfile(path):
         raise HTTPException(status_code=404, detail="Audio not found")
     return FileResponse(path, filename=recording.get("file_name") or os.path.basename(path))
 
 
 @app.get("/leads/{lead_id}/calls")
-async def lead_calls(lead_id: str):
+async def lead_calls(lead_id: str, auth: AuthContext = Depends(get_current_user)):
+    await _require_lead_tenant(lead_id, auth)
     return {"calls": await list_lead_calls(lead_id)}
 
 
@@ -1262,16 +1390,19 @@ async def lead_calls(lead_id: str):
 # RescoreRequest is defined once near WorkflowRequest above (it carries trigger,
 # call_id, call_sentiment, and the legacy trigger_source field).
 @app.post("/rescore/{lead_id}")
-async def rescore(lead_id: str, body: RescoreRequest = RescoreRequest()):
+async def rescore(lead_id: str, body: RescoreRequest = RescoreRequest(), auth: AuthContext = Depends(get_current_user)):
     """Dynamic Re-Scoring (Phase 6): re-run the existing scoring agent from the
     lead's current DB context (events/messages — which now include Call
     Intelligence's persisted analysis), persist lead_score_history, and re-trigger
     the Workflow Agent if the score changed. Reachable by:
-    - The 'Re-score this lead' button (trigger=manual)
-    - Shim's triggerRescore() on stage drag (trigger=stage_change)
-    - Phase 5 Call Intelligence handoff (trigger_source=call_intelligence, +call_id)
-    - WhatsApp inbound webhook (trigger=whatsapp_replied)
+    - The 'Re-score this lead' button (trigger=manual) — this HTTP endpoint
+    - Shim's triggerRescore() on stage drag (trigger=stage_change) — this HTTP endpoint
+    - Phase 5 Call Intelligence handoff, WhatsApp inbound, test-drive-booked —
+      these call rescore_lead() directly as a Python function via the domain
+      event bus (see _on_lead_rescored etc. above), bypassing this endpoint
+      and its auth requirement entirely — not a gap, just a different caller.
     Never raises — errors are captured and returned in the response body."""
+    await _require_lead_tenant(lead_id, auth)
     # Normalize the trigger across callers (Phase 5 sends trigger_source).
     trigger = body.trigger
     if body.trigger_source == "call_intelligence":
@@ -1281,7 +1412,7 @@ async def rescore(lead_id: str, body: RescoreRequest = RescoreRequest()):
     try:
         result = await rescore_lead(
             lead_id=lead_id,
-            tenant_id=ABC_TENANT_ID,
+            tenant_id=auth.tenant_id,
             trigger=trigger,
             call_sentiment=body.call_sentiment,
             call_id=body.call_id,
@@ -1300,10 +1431,16 @@ async def rescore(lead_id: str, body: RescoreRequest = RescoreRequest()):
 # Event-Driven Architecture (Phase 7) — observability + recovery endpoints
 # ---------------------------------------------------------------------------
 @app.get("/events")
-async def list_events(lead_id: str | None = None, limit: int = 50):
-    """Observability: list recent domain events (optionally for one lead).
-    Reads the `domain_events` log the bus persists."""
-    params = {"select": "*", "order": "created_at.desc", "limit": str(min(limit, 200))}
+async def list_events(lead_id: str | None = None, limit: int = 50, auth: AuthContext = Depends(get_current_user)):
+    """Observability: list recent domain events (optionally for one lead),
+    scoped to the caller's own tenant. Reads the `domain_events` log the bus
+    persists."""
+    params = {
+        "select": "*",
+        "order": "created_at.desc",
+        "limit": str(min(limit, 200)),
+        "tenant_id": f"eq.{auth.tenant_id}",
+    }
     if lead_id:
         params["lead_id"] = f"eq.{lead_id}"
     async with httpx.AsyncClient(base_url=SUPABASE_URL, timeout=10) as c:
@@ -1313,8 +1450,13 @@ async def list_events(lead_id: str | None = None, limit: int = 50):
 
 
 @app.post("/events/replay")
-async def replay_events():
+async def replay_events(auth: AuthContext = Depends(get_current_user)):
     """Recoverability: re-dispatch any persisted events not yet `done`
-    (pending/failed). Idempotent — handlers are safe to re-run."""
+    (pending/failed) BUS-WIDE, across all tenants — this is an operational
+    recovery action, not scoped to auth.tenant_id. Auth here only proves the
+    caller is a real logged-in user; there is no admin/role restriction
+    anywhere in the app to gate this to operators specifically (a separate,
+    pre-existing gap — no role/permission checks exist on any endpoint).
+    Idempotent — handlers are safe to re-run."""
     count = await bus.replay()
     return {"replayed": count}

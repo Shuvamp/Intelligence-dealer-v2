@@ -2,9 +2,10 @@
 import logging
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+from app.auth import AuthContext, get_current_user
 from app.services import channel_store, linkedin_analytics_store as analytics_store
 from app.services.linkedin import get_profile_url, list_admin_organizations, verify_token
 
@@ -12,17 +13,9 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-class SyncRequest(BaseModel):
-    tenant_id: str
-
-
-class DisconnectRequest(BaseModel):
-    tenant_id: str
-
-
 @router.get("/status")
-async def linkedin_status(tenant_id: str = Query(...)):
-    row = await channel_store.get(tenant_id, "linkedin")
+async def linkedin_status(auth: AuthContext = Depends(get_current_user)):
+    row = await channel_store.get(auth.tenant_id, "linkedin", token=auth.token)
     if not row:
         return {"connected": False, "handle": None, "last_sync": None}
     return {
@@ -34,7 +27,7 @@ async def linkedin_status(tenant_id: str = Query(...)):
 
 
 @router.get("/profile")
-async def linkedin_profile(tenant_id: str = Query(...)):
+async def linkedin_profile(auth: AuthContext = Depends(get_current_user)):
     """
     Return the connected LinkedIn profile + live connection state.
 
@@ -47,6 +40,7 @@ async def linkedin_profile(tenant_id: str = Query(...)):
     Side effect: when the token is found invalid, the stored row is flipped to
     'disconnected' so the rest of the app reflects reality.
     """
+    tenant_id = auth.tenant_id
     row = await channel_store.get(tenant_id, "linkedin")
     if not row or row.get("status") != "connected" or not row.get("linkedin_id"):
         return {"state": "not_connected", "profile": None}
@@ -115,23 +109,23 @@ async def linkedin_profile(tenant_id: str = Query(...)):
 
 
 @router.post("/sync")
-async def linkedin_sync(req: SyncRequest):
-    row = await channel_store.get(req.tenant_id, "linkedin")
+async def linkedin_sync(auth: AuthContext = Depends(get_current_user)):
+    row = await channel_store.get(auth.tenant_id, "linkedin", token=auth.token)
     if not row:
         raise HTTPException(status_code=404, detail="No LinkedIn connection found")
     if row.get("status") != "connected":
         raise HTTPException(status_code=400, detail="LinkedIn is not connected")
 
     now = datetime.now(timezone.utc).isoformat()
-    await channel_store.update(req.tenant_id, "linkedin", last_sync=now)
+    await channel_store.update(auth.tenant_id, "linkedin", token=auth.token, last_sync=now)
     return {"status": "success", "last_sync": now}
 
 
 @router.get("/insights")
 async def linkedin_insights(
-    tenant_id: str = Query(...),
-    date_from: str | None = Query(None),
-    date_to: str | None = Query(None),
+    date_from: str | None = None,
+    date_to: str | None = None,
+    auth: AuthContext = Depends(get_current_user),
 ):
     """
     LinkedIn insights read from stored snapshots (written by the background
@@ -146,6 +140,7 @@ async def linkedin_insights(
     "unavailable" (no org connected yet), which the frontend renders as the
     required messaging instead of a bare 0.
     """
+    tenant_id = auth.tenant_id
     empty = {
         "connected": False, "handle": None, "last_sync": None,
         "analyticsAccess": "member",
@@ -237,12 +232,12 @@ async def linkedin_insights(
 
 
 @router.get("/organizations")
-async def linkedin_organizations(tenant_id: str = Query(...)):
+async def linkedin_organizations(auth: AuthContext = Depends(get_current_user)):
     """List Company Pages (Organizations) the connected member administers.
     Only meaningful once LINKEDIN_ORG_SCOPES_ENABLED is on and the member
     reconnected with the rw_organization_admin scope — otherwise LinkedIn
     returns 403 and this surfaces "mdp_required"."""
-    row = await channel_store.get(tenant_id, "linkedin")
+    row = await channel_store.get(auth.tenant_id, "linkedin", token=auth.token)
     if not row or row.get("status") != "connected" or not row.get("access_token"):
         raise HTTPException(status_code=404, detail="No LinkedIn connection found")
     result = await list_admin_organizations(row["access_token"])
@@ -252,47 +247,42 @@ async def linkedin_organizations(tenant_id: str = Query(...)):
 
 
 class SelectOrganizationRequest(BaseModel):
-    tenant_id: str
     org_urn: str
     org_name: str | None = None
 
 
 @router.post("/organizations/select")
-async def linkedin_select_organization(req: SelectOrganizationRequest):
-    row = await channel_store.get(req.tenant_id, "linkedin")
+async def linkedin_select_organization(req: SelectOrganizationRequest, auth: AuthContext = Depends(get_current_user)):
+    row = await channel_store.get(auth.tenant_id, "linkedin", token=auth.token)
     if not row:
         raise HTTPException(status_code=404, detail="No LinkedIn connection found")
     await channel_store.update(
-        req.tenant_id, "linkedin",
+        auth.tenant_id, "linkedin",
         linkedin_org_urn=req.org_urn, linkedin_org_name=req.org_name,
     )
     return {"status": "success", "org_urn": req.org_urn, "org_name": req.org_name}
 
 
-class RefreshAnalyticsRequest(BaseModel):
-    tenant_id: str
-
-
 @router.post("/analytics/refresh")
-async def linkedin_refresh_analytics(req: RefreshAnalyticsRequest):
-    """Manually run one analytics poll for a single tenant (the dashboard's
+async def linkedin_refresh_analytics(auth: AuthContext = Depends(get_current_user)):
+    """Manually run one analytics poll for the caller's tenant (the dashboard's
     "Refresh analytics" button) instead of waiting for the next scheduled tick."""
-    row = await channel_store.get(req.tenant_id, "linkedin")
+    row = await channel_store.get(auth.tenant_id, "linkedin", token=auth.token)
     if not row or row.get("status") != "connected" or not row.get("access_token"):
         raise HTTPException(status_code=400, detail="LinkedIn is not connected")
     from app.services.linkedin_analytics_poller import refresh_tenant
     try:
-        await refresh_tenant(req.tenant_id, row)
+        await refresh_tenant(auth.tenant_id, row)
     except Exception:  # noqa: BLE001
-        logger.exception("[linkedin:analytics] manual refresh failed tenant=%s", req.tenant_id)
+        logger.exception("[linkedin:analytics] manual refresh failed tenant=%s", auth.tenant_id)
         raise HTTPException(status_code=502, detail="LinkedIn analytics refresh failed")
     return {"status": "success"}
 
 
 @router.post("/disconnect")
-async def linkedin_disconnect(req: DisconnectRequest):
-    row = await channel_store.get(req.tenant_id, "linkedin")
+async def linkedin_disconnect(auth: AuthContext = Depends(get_current_user)):
+    row = await channel_store.get(auth.tenant_id, "linkedin", token=auth.token)
     if not row:
         raise HTTPException(status_code=404, detail="No LinkedIn connection found")
-    await channel_store.update(req.tenant_id, "linkedin", status="disconnected", access_token="")
+    await channel_store.update(auth.tenant_id, "linkedin", token=auth.token, status="disconnected", access_token="")
     return {"status": "success", "message": "LinkedIn disconnected"}

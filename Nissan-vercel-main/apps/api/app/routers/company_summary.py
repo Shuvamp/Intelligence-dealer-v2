@@ -7,9 +7,10 @@ POST here is synchronous — one bounded Groq call, not a multi-page crawl.
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+from app.auth import AuthContext, get_current_user
 from agents.company_summary.service import (
     ExtractionNotEligible,
     create_summary,
@@ -23,7 +24,6 @@ router = APIRouter()
 # ── Request / Response models ────────────────────────────────────────────────
 
 class CreateSummaryRequest(BaseModel):
-    tenant_id: str
     extraction_id: str
 
 
@@ -70,20 +70,20 @@ def _dict_to_response(d: dict) -> SummaryResponse:
 # ── Endpoints ─────────────────────────────────────────────────────────────────
 
 @router.post("/summaries", response_model=SummaryResponse)
-async def create_summary_endpoint(body: CreateSummaryRequest) -> SummaryResponse:
+async def create_summary_endpoint(body: CreateSummaryRequest, auth: AuthContext = Depends(get_current_user)) -> SummaryResponse:
     """Synchronous: validates the referenced extraction is ready, runs the
     graph inline, and returns the completed (ready or failed) summary in one
     response — no polling needed, unlike Phase 2's crawl."""
     try:
-        result = await create_summary(body.tenant_id, body.extraction_id)
+        result = await create_summary(auth.tenant_id, body.extraction_id)
     except ExtractionNotEligible as e:
         raise HTTPException(status_code=400, detail=str(e))
     return _dict_to_response(result)
 
 
 @router.get("/summaries/{summary_id}", response_model=SummaryResponse)
-async def get_summary_endpoint(summary_id: str, tenant_id: str) -> SummaryResponse:
-    row = await get_summary(summary_id, tenant_id)
+async def get_summary_endpoint(summary_id: str, auth: AuthContext = Depends(get_current_user)) -> SummaryResponse:
+    row = await get_summary(summary_id, auth.tenant_id)
     if not row:
         raise HTTPException(status_code=404, detail=f"Summary {summary_id} not found")
     return _dict_to_response(row)
@@ -91,8 +91,8 @@ async def get_summary_endpoint(summary_id: str, tenant_id: str) -> SummaryRespon
 
 @router.get("/summaries", response_model=list[SummaryResponse])
 async def list_summaries_endpoint(
-    tenant_id: str, extraction_id: str | None = None, context_id: str | None = None,
-    status: str | None = None, limit: int = 50,
+    extraction_id: str | None = None, context_id: str | None = None,
+    status: str | None = None, limit: int = 50, auth: AuthContext = Depends(get_current_user),
 ) -> list[SummaryResponse]:
-    rows = await list_summaries(tenant_id, extraction_id, context_id, status, limit)
+    rows = await list_summaries(auth.tenant_id, extraction_id, context_id, status, limit)
     return [_dict_to_response(r) for r in rows]

@@ -29,16 +29,22 @@ export function DashCard({
   className = '',
   glass = false,
   delay = 0,
+  onClick,
   children,
 }: {
   className?: string
   glass?: boolean
   delay?: number
+  onClick?: () => void
   children: ReactNode
 }) {
   return (
     <motion.div
       {...fadeUp(delay)}
+      onClick={onClick}
+      role={onClick ? 'button' : undefined}
+      tabIndex={onClick ? 0 : undefined}
+      onKeyDown={onClick ? (e) => { if (e.key === 'Enter' || e.key === ' ') onClick() } : undefined}
       className={`rounded-[16px] border border-[#ECECEF] p-5 shadow-[0_1px_2px_rgba(16,24,40,0.04),0_8px_24px_-8px_rgba(16,24,40,0.08)] transition-shadow duration-200 hover:shadow-[0_2px_4px_rgba(16,24,40,0.06),0_16px_32px_-8px_rgba(16,24,40,0.12)] ${
         glass ? 'bg-white/70 backdrop-blur-md' : 'bg-white'
       } ${className}`}
@@ -51,8 +57,12 @@ export function DashCard({
 // Compact number formatting — one implementation, used by every tile, axis,
 // table cell and funnel step on this page.
 export function compact(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`
+  // Compact by magnitude so negatives fold too (-1_500_000 → "-1.5M"); a bare
+  // n >= 1_000 test let negatives fall through to a full-length uncompacted number.
+  const abs = Math.abs(n)
+  const sign = n < 0 ? '-' : ''
+  if (abs >= 1_000_000) return `${sign}${(abs / 1_000_000).toFixed(1)}M`
+  if (abs >= 1_000) return `${sign}${(abs / 1_000).toFixed(1)}K`
   return n.toLocaleString('en-IN')
 }
 

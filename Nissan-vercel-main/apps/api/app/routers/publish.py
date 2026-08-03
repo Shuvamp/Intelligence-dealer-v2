@@ -19,9 +19,10 @@ import base64
 import logging
 
 import httpx
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
+from app.auth import AuthContext, get_current_user
 from app.services import channel_store, instagram_analytics_store, linkedin_analytics_store
 from app.services.facebook import FacebookPublishError, publish_post as facebook_publish
 from app.services.instagram import InstagramPublishError, publish_post as instagram_publish
@@ -36,7 +37,6 @@ _DEFAULT_PLATFORMS = ["instagram", "facebook", "linkedin", "youtube"]
 
 
 class PublishRequest(BaseModel):
-    tenant_id: str
     caption: str
     image_url: str | None = None      # fetched server-side into bytes
     image_base64: str | None = None   # optional inline image (data-URI tolerated)
@@ -60,7 +60,8 @@ async def _resolve_image_bytes(image_url: str | None, image_base64: str | None) 
 
 
 @router.post("")
-async def publish(req: PublishRequest):
+async def publish(req: PublishRequest, auth: AuthContext = Depends(get_current_user)):
+    tenant_id = auth.tenant_id
     targets = req.platforms or _DEFAULT_PLATFORMS
     results: dict[str, dict] = {}
 
@@ -73,7 +74,7 @@ async def publish(req: PublishRequest):
         logger.warning("[publish] image fetch failed: %s", e)
 
     for platform in targets:
-        row = await channel_store.get(req.tenant_id, platform)
+        row = await channel_store.get(tenant_id, platform, token=auth.token)
         connected = bool(row and row.get("status") == "connected" and row.get("access_token"))
         if not connected:
             results[platform] = {"status": "skipped", "reason": "not_connected"}
@@ -95,7 +96,7 @@ async def publish(req: PublishRequest):
                 if urn:
                     try:
                         await linkedin_analytics_store.insert_post(
-                            req.tenant_id, urn, req.caption or "", req.title or "",
+                            tenant_id, urn, req.caption or "", req.title or "",
                             org_urn=row.get("linkedin_org_urn"),
                             image_asset_urn=res.get("asset_urn"),
                         )
@@ -103,7 +104,7 @@ async def publish(req: PublishRequest):
                         logger.warning("[publish:linkedin] could not record URN %s", urn)
             elif platform == "youtube":
                 results[platform] = await youtube_publish(
-                    req.tenant_id, row, req.title or "", req.description or "",
+                    tenant_id, row, req.title or "", req.description or "",
                     req.video_url, req.privacy_status,
                 )
             elif platform == "facebook":
@@ -111,10 +112,10 @@ async def publish(req: PublishRequest):
                 page_token = row.get("access_token")
                 logger.info(
                     "[publish:facebook] tenant=%s page_id=%s page_name=%s caption_len=%d has_image=%s",
-                    req.tenant_id, page_id, row.get("page_name"), len(req.caption or ""), bool(image_bytes),
+                    tenant_id, page_id, row.get("page_name"), len(req.caption or ""), bool(image_bytes),
                 )
                 if not page_id:
-                    logger.error("[publish:facebook] tenant=%s missing page_id on connection row", req.tenant_id)
+                    logger.error("[publish:facebook] tenant=%s missing page_id on connection row", tenant_id)
                     results[platform] = {"status": "error", "error": "Facebook connection missing page_id — reconnect"}
                 else:
                     results[platform] = await facebook_publish(
@@ -123,7 +124,7 @@ async def publish(req: PublishRequest):
             elif platform == "instagram":
                 ig_user_id = row.get("instagram_id")
                 if not ig_user_id:
-                    logger.error("[publish:instagram] tenant=%s missing instagram_id on connection row", req.tenant_id)
+                    logger.error("[publish:instagram] tenant=%s missing instagram_id on connection row", tenant_id)
                     results[platform] = {"status": "error", "error": "Instagram connection missing instagram_id — reconnect"}
                 elif not req.image_url:
                     # Instagram's Graph API fetches the image itself — a public
@@ -132,7 +133,7 @@ async def publish(req: PublishRequest):
                 else:
                     logger.info(
                         "[publish:instagram] tenant=%s ig_user_id=%s caption_len=%d",
-                        req.tenant_id, ig_user_id, len(req.caption or ""),
+                        tenant_id, ig_user_id, len(req.caption or ""),
                     )
                     results[platform] = await instagram_publish(
                         ig_user_id, row["access_token"], req.caption, req.image_url,
@@ -143,7 +144,7 @@ async def publish(req: PublishRequest):
                     if media_id:
                         try:
                             await instagram_analytics_store.insert_post(
-                                req.tenant_id, media_id, req.caption or "",
+                                tenant_id, media_id, req.caption or "",
                                 media_type="IMAGE", media_url=req.image_url,
                             )
                         except Exception:  # noqa: BLE001

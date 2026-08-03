@@ -1,4 +1,5 @@
 import { createServerFn } from '@tanstack/react-start'
+import { agentFetchJson } from './agent-client'
 
 export interface RescoreResult {
   score_changed: boolean
@@ -17,18 +18,9 @@ export interface RescoreResult {
 export const runRescore = createServerFn({ method: 'POST' })
   .validator((d: { lead_id: string; trigger: string }) => d)
   .handler(async ({ data }): Promise<RescoreResult> => {
-    const apiUrl =
-      (import.meta.env.VITE_AGENT_API_URL as string | undefined) ?? 'http://localhost:8000'
-    const res = await fetch(`${apiUrl}/rescore/${data.lead_id}`, {
+    return agentFetchJson<RescoreResult>(`/rescore/${data.lead_id}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ trigger: data.trigger }),
     })
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}))
-      throw new Error(
-        (err as { detail?: string }).detail ?? `Re-score failed: ${res.status}`,
-      )
-    }
-    return res.json() as Promise<RescoreResult>
   })

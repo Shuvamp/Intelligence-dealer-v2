@@ -20,6 +20,7 @@ import {
 } from 'lucide-react'
 import { ChannelIcon } from '#/components/marketing/ChannelIcon'
 import { Button, formatIN, formatINTime } from '#/components/ui/kit'
+import { CHANNEL_META } from '#/lib/channels'
 
 export const Route = createFileRoute('/_authed/channels')({
   validateSearch: (search: Record<string, unknown>) => ({
@@ -29,18 +30,6 @@ export const Route = createFileRoute('/_authed/channels')({
   loader: async () => ({ channels: await getChannelStatus() }),
   component: ConnectedChannels,
 })
-
-const CHANNEL_META: Record<string, { label: string; color: string; bg: string; description: string }> = {
-  instagram:       { label: 'Instagram',          color: '#E1306C', bg: '#FDF2F8', description: 'Post to Instagram Feed, Stories, and Reels automatically.' },
-  facebook:        { label: 'Facebook',            color: '#1877F2', bg: '#EFF6FF', description: 'Publish posts and updates to your Facebook Business Page.' },
-  linkedin:        { label: 'LinkedIn',            color: '#0A66C2', bg: '#EFF6FF', description: 'Share posts and updates to your LinkedIn Company Page.' },
-  google_business: { label: 'Google Business',     color: '#34A853', bg: '#F0FDF4', description: 'Publish updates to your Google Business Profile listing.' },
-  whatsapp:        { label: 'WhatsApp Business',   color: '#25D366', bg: '#F0FDF4', description: 'Send campaign messages to opted-in customers via WhatsApp.' },
-  x:               { label: 'X (Twitter)',         color: '#000000', bg: '#F4F4F5', description: 'Post updates and threads to your X (formerly Twitter) profile.' },
-  youtube:         { label: 'YouTube',             color: '#FF0000', bg: '#FEF2F2', description: 'Publish video updates and community posts to your channel.' },
-  telegram:        { label: 'Telegram',            color: '#229ED9', bg: '#EFF9FF', description: 'Broadcast campaign messages to your Telegram channel.' },
-  threads:         { label: 'Threads',             color: '#000000', bg: '#F4F4F5', description: 'Share posts and updates to your Threads profile.' },
-}
 
 // Known LinkedIn company/profile page for the demo tenant. Used when the LinkedIn
 // The OIDC token (openid/profile/email/w_member_social) can't resolve the

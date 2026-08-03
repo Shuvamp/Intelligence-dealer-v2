@@ -4,9 +4,9 @@ import {
   getYouTubeStatus,
   disconnectYouTube,
   getYouTubeConnectUrl,
-  getCurrentTenantId,
   publishYouTubeVideo,
 } from '#/lib/marketing'
+import { getAgentAccessToken } from '#/lib/agent-client'
 import type { YouTubeStatus } from '#/lib/types'
 import {
   ArrowLeft,
@@ -20,15 +20,15 @@ import {
 
 export const Route = createFileRoute('/_authed/marketing/youtube-channel')({
   loader: async () => {
-    const [status, tenantId] = await Promise.all([getYouTubeStatus(), getCurrentTenantId()])
-    return { status, tenantId }
+    const [status, accessToken] = await Promise.all([getYouTubeStatus(), getAgentAccessToken()])
+    return { status, accessToken }
   },
   component: YouTubeChannelPage,
 })
 
 function YouTubeChannelPage() {
   const router = useRouter()
-  const { status: initial, tenantId } = Route.useLoaderData()
+  const { status: initial, accessToken } = Route.useLoaderData()
 
   const [status, setStatus] = useState<YouTubeStatus>(initial)
   const [busy, setBusy] = useState<string | null>(null)
@@ -83,12 +83,12 @@ function YouTubeChannelPage() {
   }
 
   const handlePublish = async () => {
-    if (!file || !title.trim() || !tenantId) return
+    if (!file || !title.trim() || !accessToken) return
     setPublishing(true)
     setBanner(null)
     setLastPublished(null)
     try {
-      const res = await publishYouTubeVideo(tenantId, file, {
+      const res = await publishYouTubeVideo(accessToken, file, {
         title: title.trim(), description, tags, privacy_status: privacyStatus,
       })
       if (res.status === 'success' && res.video_id && res.video_url) {
@@ -99,7 +99,10 @@ function YouTubeChannelPage() {
         setBanner({ type: 'error', message: res.error ?? 'Publish failed.' })
       }
     } catch (e) {
-      setBanner({ type: 'error', message: e instanceof Error ? e.message : 'Publish failed.' })
+      // The thrown text carries raw Supabase/FastAPI internals — banner gets a
+      // fixed string, the real cause goes to the console.
+      console.error('[youtube-channel] publish failed', e)
+      setBanner({ type: 'error', message: 'Could not publish the video — please try again.' })
     } finally {
       setPublishing(false)
     }
@@ -274,7 +277,7 @@ function YouTubeChannelPage() {
         </select>
 
         <button
-          disabled={publishing || !file || !title.trim() || !tenantId}
+          disabled={publishing || !file || !title.trim() || !accessToken}
           onClick={handlePublish}
           className="flex items-center gap-2 rounded-[10px] px-5 py-2.5 text-[13px] font-semibold text-white transition disabled:opacity-50"
           style={{ background: '#FF0000' }}

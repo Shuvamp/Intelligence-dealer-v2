@@ -22,9 +22,10 @@ import logging
 from datetime import datetime, timezone
 
 import httpx
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, Query
 from fastapi.responses import HTMLResponse, RedirectResponse
 
+from app.auth import AuthContext, get_current_user
 from app.config import (
     AUTH_REDIRECT_URI,
     FACEBOOK_APP_ID,
@@ -66,13 +67,14 @@ def _front(suffix: str = "") -> str:
 # ─────────────────────────────────────────────────────────────────────────────
 
 @router.get("/instagram/login")
-async def instagram_login(tenant_id: str = Query(..., description="Tenant UUID")):
+async def instagram_login(auth: AuthContext = Depends(get_current_user)):
     """
-    Step 1 — Start Meta OAuth flow.
+    Step 1 — Start Meta OAuth flow for the caller's own tenant.
 
     Generates a random CSRF state token (maps to tenant_id),
-    builds the Facebook OAuth URL with required scopes,
-    and 302-redirects the browser to Facebook login.
+    builds the Facebook OAuth URL with required scopes, and returns it as
+    JSON — the browser does the actual top-level navigation client-side,
+    since a redirect response can't carry the caller's Authorization header.
 
     Scopes requested:
       - instagram_basic      : read IG profile and media
@@ -82,10 +84,10 @@ async def instagram_login(tenant_id: str = Query(..., description="Tenant UUID")
     The user will see the Facebook login dialog, then a permissions screen.
     After approval, Meta calls /auth/instagram/callback?code=XXX&state=XXX.
     """
-    state = create_oauth_state(tenant_id)
+    state = create_oauth_state(auth.tenant_id)
     oauth_url = build_oauth_url(state=state, redirect_uri=AUTH_REDIRECT_URI)
-    logger.info("[auth:login] tenant=%s state_prefix=%s → redirecting to Meta", tenant_id, state[:8])
-    return RedirectResponse(url=oauth_url, status_code=302)
+    logger.info("[auth:login] tenant=%s state_prefix=%s → issuing Meta consent URL", auth.tenant_id, state[:8])
+    return {"oauth_url": oauth_url}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -306,16 +308,17 @@ if (window.opener && !window.opener.closed) {{
 # ─────────────────────────────────────────────────────────────────────────────
 
 @router.get("/linkedin/login")
-async def linkedin_login(tenant_id: str = Query(..., description="Tenant UUID")):
+async def linkedin_login(auth: AuthContext = Depends(get_current_user)):
     """
-    Step 1 — Start LinkedIn OAuth flow.
-    Generates CSRF state, redirects to linkedin.com/oauth/v2/authorization.
+    Step 1 — Start LinkedIn OAuth flow for the caller's own tenant.
+    Generates CSRF state and returns the linkedin.com/oauth/v2/authorization
+    URL as JSON — the browser does the actual top-level navigation client-side.
     Scopes: openid profile email w_member_social
     """
-    state = create_oauth_state(tenant_id)
+    state = create_oauth_state(auth.tenant_id)
     oauth_url = linkedin_build_oauth_url(state=state)
-    logger.info("[linkedin:login] tenant=%s state_prefix=%s → redirecting to LinkedIn", tenant_id, state[:8])
-    return RedirectResponse(url=oauth_url, status_code=302)
+    logger.info("[linkedin:login] tenant=%s state_prefix=%s → issuing LinkedIn consent URL", auth.tenant_id, state[:8])
+    return {"oauth_url": oauth_url}
 
 
 @router.get("/linkedin/callback")

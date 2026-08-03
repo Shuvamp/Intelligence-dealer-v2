@@ -3,19 +3,7 @@
  * See docs/planner/03_COMPANY_SUMMARY.md.
  */
 import { createServerFn } from '@tanstack/react-start'
-import { getSupabaseServerClient } from './supabase.server'
-
-const AGENT_BASE = (import.meta.env.VITE_AGENT_API_URL as string | undefined) ?? 'http://localhost:8000'
-
-async function tenantId(supabase: ReturnType<typeof getSupabaseServerClient>) {
-  const {
-    data: { user },
-  } = await supabase.auth.getUser()
-  if (!user) throw new Error('Not authenticated')
-  const { data } = await supabase.from('users').select('tenant_id').eq('id', user.id).single()
-  if (!data?.tenant_id) throw new Error('User has no tenant')
-  return data.tenant_id as string
-}
+import { agentFetchJson } from './agent-client'
 
 export interface SummaryResult {
   summary_id: string
@@ -37,45 +25,36 @@ export interface SummaryResult {
 }
 
 // Synchronous — one bounded Groq call, unlike the async extraction endpoint.
+// Synchronous — one bounded Groq call, unlike the async extraction endpoint.
 export const createSummary = createServerFn({ method: 'POST' })
   .validator((d: { extraction_id: string }) => d)
   .handler(async ({ data }): Promise<SummaryResult> => {
-    const supabase = getSupabaseServerClient()
-    const tenant_id = await tenantId(supabase)
-
-    const res = await fetch(`${AGENT_BASE}/company-summary/summaries`, {
+    return agentFetchJson<SummaryResult>('/company-summary/summaries', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ tenant_id, extraction_id: data.extraction_id }),
+      body: JSON.stringify({ extraction_id: data.extraction_id }),
     })
-    if (!res.ok) {
-      const err = (await res.json().catch(() => ({ detail: 'Failed to generate summary' }))) as { detail?: string }
-      throw new Error(typeof err.detail === 'string' ? err.detail : 'Failed to generate summary')
-    }
-    return res.json() as Promise<SummaryResult>
   })
 
 export const getSummary = createServerFn({ method: 'GET' })
   .validator((d: { summary_id: string }) => d)
   .handler(async ({ data }): Promise<SummaryResult | null> => {
-    const supabase = getSupabaseServerClient()
-    const tenant_id = await tenantId(supabase)
-
-    const res = await fetch(`${AGENT_BASE}/company-summary/summaries/${data.summary_id}?tenant_id=${tenant_id}`)
-    if (!res.ok) return null
-    return res.json() as Promise<SummaryResult>
+    try {
+      return await agentFetchJson<SummaryResult>(`/company-summary/summaries/${data.summary_id}`)
+    } catch {
+      return null
+    }
   })
 
 export const listSummaries = createServerFn({ method: 'GET' })
   .validator((d: { context_id?: string; extraction_id?: string; limit?: number } | undefined) => d ?? {})
   .handler(async ({ data }): Promise<Array<SummaryResult>> => {
-    const supabase = getSupabaseServerClient()
-    const tenant_id = await tenantId(supabase)
-
-    const params = new URLSearchParams({ tenant_id, limit: String(data.limit ?? 20) })
+    const params = new URLSearchParams({ limit: String(data.limit ?? 20) })
     if (data.context_id) params.set('context_id', data.context_id)
     if (data.extraction_id) params.set('extraction_id', data.extraction_id)
-    const res = await fetch(`${AGENT_BASE}/company-summary/summaries?${params}`)
-    if (!res.ok) return []
-    return res.json() as Promise<Array<SummaryResult>>
+    try {
+      return await agentFetchJson<Array<SummaryResult>>(`/company-summary/summaries?${params}`)
+    } catch {
+      return []
+    }
   })

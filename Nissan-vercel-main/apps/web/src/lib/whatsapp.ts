@@ -1,4 +1,5 @@
 import { createServerFn } from '@tanstack/react-start'
+import { agentFetchJson } from './agent-client'
 import type { WhatsAppMessageStatus } from './types'
 
 export interface WhatsAppSendResult {
@@ -26,9 +27,7 @@ export const sendWhatsAppMessage = createServerFn({ method: 'POST' })
     media_type?: WhatsAppMediaType | null
   }) => d)
   .handler(async ({ data }): Promise<WhatsAppSendResult> => {
-    const apiUrl =
-      (import.meta.env.VITE_AGENT_API_URL as string | undefined) ?? 'http://localhost:8000'
-    const res = await fetch(`${apiUrl}/whatsapp/send/${data.lead_id}`, {
+    return agentFetchJson<WhatsAppSendResult>(`/whatsapp/send/${data.lead_id}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -38,11 +37,4 @@ export const sendWhatsAppMessage = createServerFn({ method: 'POST' })
         media_type: data.media_type ?? null,
       }),
     })
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}))
-      throw new Error(
-        (err as { detail?: string }).detail ?? `WhatsApp send failed: ${res.status}`,
-      )
-    }
-    return res.json() as Promise<WhatsAppSendResult>
   })

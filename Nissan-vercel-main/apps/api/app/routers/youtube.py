@@ -20,10 +20,10 @@ Flow:
 import logging
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, Form, HTTPException, Query, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse
-from pydantic import BaseModel
 
+from app.auth import AuthContext, get_current_user
 from app.config import FRONTEND_URL
 from app.services import channel_store, youtube_video_store as video_store
 from app.services.youtube import (
@@ -53,12 +53,15 @@ def _js(s: str) -> str:
 
 
 @router.get("/connect")
-async def youtube_connect(tenant_id: str = Query(..., description="Tenant UUID")):
-    """Step 1 — start Google OAuth flow."""
-    state = create_oauth_state(tenant_id)
+async def youtube_connect(auth: AuthContext = Depends(get_current_user)):
+    """Step 1 — start Google OAuth flow for the caller's own tenant. Returns
+    the consent URL as JSON — the browser does the actual top-level
+    navigation client-side, since a redirect response can't carry the
+    caller's Authorization header."""
+    state = create_oauth_state(auth.tenant_id)
     oauth_url = build_oauth_url(state)
-    logger.info("[youtube:connect] tenant=%s state_prefix=%s → redirecting to Google", tenant_id, state[:8])
-    return RedirectResponse(url=oauth_url, status_code=302)
+    logger.info("[youtube:connect] tenant=%s state_prefix=%s → issuing Google consent URL", auth.tenant_id, state[:8])
+    return {"oauth_url": oauth_url}
 
 
 @router.get("/callback")
@@ -152,8 +155,8 @@ if (window.opener && !window.opener.closed) {{
 
 
 @router.get("/status")
-async def youtube_status(tenant_id: str = Query(...)):
-    row = await channel_store.get(tenant_id, "youtube")
+async def youtube_status(auth: AuthContext = Depends(get_current_user)):
+    row = await channel_store.get(auth.tenant_id, "youtube", token=auth.token)
     if not row or row.get("status") != "connected":
         return {"connected": False, "handle": None, "last_sync": None, "channel_id": None, "channel_name": None}
     return {
@@ -165,35 +168,33 @@ async def youtube_status(tenant_id: str = Query(...)):
     }
 
 
-class DisconnectRequest(BaseModel):
-    tenant_id: str
-
-
 @router.post("/disconnect")
-async def youtube_disconnect(req: DisconnectRequest):
-    row = await channel_store.get(req.tenant_id, "youtube")
+async def youtube_disconnect(auth: AuthContext = Depends(get_current_user)):
+    row = await channel_store.get(auth.tenant_id, "youtube", token=auth.token)
     if not row:
         raise HTTPException(status_code=404, detail="No YouTube connection found")
     await revoke_token(row.get("access_token") or row.get("refresh_token") or "")
-    await channel_store.update(req.tenant_id, "youtube", status="disconnected", access_token="", refresh_token="")
+    await channel_store.update(auth.tenant_id, "youtube", token=auth.token, status="disconnected", access_token="", refresh_token="")
     return {"status": "success", "message": "YouTube disconnected"}
 
 
 @router.post("/publish")
 async def youtube_publish(
-    tenant_id: str = Form(...),
     title: str = Form(...),
     description: str = Form(""),
     tags: str = Form(""),
     privacy_status: str = Form("private"),
     video: UploadFile = None,
+    auth: AuthContext = Depends(get_current_user),
 ):
     """Upload a video to the connected YouTube channel (YouTube Data API v3
-    resumable upload). Accepts multipart form data: tenant_id, title,
-    description, tags (comma-separated), privacy_status, video file."""
+    resumable upload). Accepts multipart form data: title, description, tags
+    (comma-separated), privacy_status, video file. tenant_id comes from the
+    verified caller token, not the form body."""
     if video is None:
         raise HTTPException(status_code=400, detail="video file is required")
 
+    tenant_id = auth.tenant_id
     row = await channel_store.get(tenant_id, "youtube")
     if not row or row.get("status") != "connected" or not row.get("access_token"):
         raise HTTPException(status_code=400, detail="YouTube is not connected")
