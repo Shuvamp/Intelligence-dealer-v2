@@ -1,4 +1,5 @@
 import asyncio
+import mimetypes
 import json
 import logging
 import os
@@ -49,6 +50,8 @@ from agents.events import bus, DomainEvent, EventType  # Phase 7 — event bus
 
 from app.routers import marketing, instagram, auth, linkedin, youtube, facebook, channels, publish, context_planner, website_extraction, company_summary, seo_agent, aeo_agent, recommendation_engine, report_generator, marketing_strategy, marketing_budget_planner, whatsapp_channel, assignments
 from app.routers import db as db_router
+from app.config import SUPABASE_POSTERS_BUCKET
+from app import storage
 
 # GROQ_API_KEY (and the rest of apps/api/.env) is read ONCE at import time above.
 # uvicorn --reload only watches .py files, so after editing .env you must
@@ -1189,6 +1192,35 @@ async def calls_upload(lead_id: str = Form(...), audio_file: UploadFile = File(.
     # Fire-and-forget: never block the upload on transcription/LLM.
     asyncio.create_task(process_call(call_id))
     return {"call_id": call_id, "status": "uploaded"}
+
+
+@app.post("/whatsapp/upload")
+async def whatsapp_upload(file: UploadFile = File(...)):
+    """Upload WhatsApp media to Supabase Storage and return a public URL.
+
+    The Lead Detail WhatsApp panel uses this before sending media as a public
+    URL, which is what the Meta Cloud API send path expects.
+    """
+    ext = os.path.splitext(file.filename or "")[1].lower()
+    allowed = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".mov", ".webm", ".pdf", ".doc", ".docx"}
+    if ext not in allowed:
+        raise HTTPException(status_code=400, detail=f"Unsupported file format '{ext}'. Allowed: {sorted(allowed)}")
+
+    contents = await file.read()
+    if not contents:
+        raise HTTPException(status_code=400, detail="Empty file")
+    if len(contents) > 25 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="File exceeds 25 MB limit")
+
+    object_key = f"whatsapp/{ABC_TENANT_ID}/{uuid.uuid4().hex}{ext}"
+    content_type = mimetypes.guess_type(file.filename or object_key)[0] or "application/octet-stream"
+    try:
+        public_url = storage.upload(SUPABASE_POSTERS_BUCKET, object_key, contents, content_type)
+    except Exception as exc:
+        logger.exception("[whatsapp:upload] storage upload failed")
+        raise HTTPException(status_code=502, detail="WhatsApp media upload failed") from exc
+
+    return {"url": public_url, "filename": file.filename or os.path.basename(object_key)}
 
 
 @app.post("/calls/{call_id}/analyze")

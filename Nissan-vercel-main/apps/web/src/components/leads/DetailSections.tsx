@@ -1,17 +1,17 @@
 import { useEffect, useRef, useState } from 'react'
 import { useRouter } from '@tanstack/react-router'
 import {
-  Phone, FileText, ListChecks, Loader2, Plus, Check, MessageSquareText, Send,
+  Phone, FileText, ListChecks, Loader2, Plus, Check, MessageSquareText, Bell,
   Mic, Upload, AudioLines, AlertTriangle, Sparkles, TrendingUp,
 } from 'lucide-react'
 import { Panel, PanelHeader, timeAgo, formatINTime } from '#/components/ui/kit'
-import { addLeadMessage, addLeadTask, completeLeadTask } from '#/lib/leads'
+import { addLeadTask, completeLeadTask } from '#/lib/leads'
 import {
   getLeadCalls, analyzeCall, uploadCallRecording,
   type LeadCall, type CallStatus,
 } from '#/lib/calls'
 import { cn } from '#/lib/utils'
-import type { LeadDetail, LeadMessageChannel, ScoreHistoryEntry } from '#/lib/types'
+import type { LeadDetail, ScoreHistoryEntry } from '#/lib/types'
 
 // Phase 2 — Lead Board UI: the 3 detail-view sections that didn't exist
 // before this phase (Call History reuses lead_events — no new component
@@ -272,30 +272,15 @@ export function CallIntelligence({ leadId }: { leadId: string }) {
   )
 }
 
-// ── Messages — manual log + (separately) persisted Follow-up Agent drafts ──
-const CHANNEL_LABEL: Record<LeadMessageChannel, string> = {
-  whatsapp: 'WhatsApp', sms: 'SMS', email: 'Email', call_note: 'Call note',
-}
-
 export function MessagesPanel({ detail }: { detail: LeadDetail }) {
-  const router = useRouter()
-  const [open, setOpen] = useState(false)
-  const [channel, setChannel] = useState<LeadMessageChannel>('whatsapp')
-  const [body, setBody] = useState('')
-  const [saving, setSaving] = useState(false)
+  const [showInbound, setShowInbound] = useState(false)
 
-  async function submit() {
-    if (!body.trim() || saving) return
-    setSaving(true)
-    try {
-      await addLeadMessage({ data: { lead_id: detail.lead.id, channel, body: body.trim() } })
-      setBody('')
-      setOpen(false)
-      await router.invalidate()
-    } finally {
-      setSaving(false)
-    }
-  }
+  const sentMessages = detail.messages.filter(
+    (m) => m.channel === 'whatsapp' && m.direction === 'outbound' && m.source === 'whatsapp_agent',
+  )
+  const inboundMessages = detail.messages.filter(
+    (m) => m.channel === 'whatsapp' && m.direction === 'inbound',
+  )
 
   return (
     <Panel className="overflow-hidden">
@@ -305,75 +290,52 @@ export function MessagesPanel({ detail }: { detail: LeadDetail }) {
         action={
           <button
             type="button"
-            onClick={() => setOpen((v) => !v)}
+            onClick={() => setShowInbound((v) => !v)}
             className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] font-semibold text-muted-foreground transition hover:bg-muted hover:text-foreground"
           >
-            <Plus className="h-3.5 w-3.5" /> Log
+            <Bell className="h-3.5 w-3.5" />
+            {inboundMessages.length ? (
+              <span className="rounded-full bg-rose-50 px-1.5 py-0.5 text-[9.5px] font-bold text-rose-700">
+                {inboundMessages.length}
+              </span>
+            ) : null}
           </button>
         }
       />
-      {open ? (
-        <div className="space-y-2 border-b border-border bg-muted/30 px-5 py-3">
-          <div className="flex gap-1.5">
-            {(Object.keys(CHANNEL_LABEL) as Array<LeadMessageChannel>).map((c) => (
-              <button
-                key={c}
-                type="button"
-                onClick={() => setChannel(c)}
-                className={cn(
-                  'rounded-full px-2.5 py-1 text-[11px] font-semibold transition',
-                  channel === c ? 'bg-foreground text-background' : 'border border-border text-muted-foreground hover:text-foreground',
-                )}
-              >
-                {CHANNEL_LABEL[c]}
-              </button>
-            ))}
-          </div>
-          <textarea
-            value={body}
-            onChange={(e) => setBody(e.target.value)}
-            placeholder="What was sent to the customer?"
-            rows={2}
-            className="input w-full resize-none"
-          />
-          <button
-            type="button"
-            onClick={submit}
-            disabled={!body.trim() || saving}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-foreground px-3 py-1.5 text-[12px] font-semibold text-background transition hover:opacity-90 disabled:opacity-50"
-          >
-            {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
-            Save
-          </button>
+      {showInbound ? (
+        <div className="border-b border-border bg-muted/30 px-5 py-3">
+          {inboundMessages.length === 0 ? (
+            <p className="text-[12px] text-muted-foreground">No inbound customer messages yet.</p>
+          ) : (
+            <ul className="space-y-2">
+              {inboundMessages.map((m) => (
+                <li key={m.id} className="rounded-lg border border-sky-200 bg-sky-50/60 px-3 py-2.5">
+                  <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-sky-700">
+                    <span>From customer</span>
+                    <span className="num text-sky-700/70">{timeAgo(m.created_at)}</span>
+                  </div>
+                  <p className="mt-1 whitespace-pre-line text-[12.5px] leading-snug text-foreground">{m.body}</p>
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
       ) : null}
-      {detail.messages.length === 0 ? (
+      {sentMessages.length === 0 ? (
         <div className="flex flex-col items-center gap-2 px-5 py-8 text-center">
           <MessageSquareText className="h-5 w-5 text-muted-foreground/40" />
-          <p className="text-[12.5px] text-muted-foreground">No messages logged yet.</p>
+          <p className="text-[12.5px] text-muted-foreground">No sent WhatsApp messages yet.</p>
         </div>
       ) : (
         <ul className="divide-y divide-border">
-          {detail.messages.map((m) => (
+          {sentMessages.map((m) => (
             <li key={m.id} className="px-5 py-3">
               <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-muted-foreground">
-                  {CHANNEL_LABEL[m.channel]}
-                  {m.direction === 'inbound' ? (
-                    <span className="rounded bg-blue-50 px-1 py-0.5 text-[9.5px] font-semibold text-blue-700">
-                      Inbound
-                    </span>
-                  ) : null}
-                  {m.source === 'agent' ? (
-                    <span className="rounded bg-fuchsia-50 px-1 py-0.5 text-[9.5px] font-semibold text-fuchsia-700">
-                      Follow-up agent
-                    </span>
-                  ) : null}
-                  {m.source === 'whatsapp_agent' ? (
-                    <span className="rounded bg-green-50 px-1 py-0.5 text-[9.5px] font-semibold text-green-700">
-                      Sent via API
-                    </span>
-                  ) : null}
+                  WhatsApp
+                  <span className="rounded bg-green-50 px-1 py-0.5 text-[9.5px] font-semibold text-green-700">
+                    Sent via API
+                  </span>
                   {/* WhatsApp delivery status badge (Phase 4) */}
                   {m.channel === 'whatsapp' && m.status ? (
                     <span className={cn(

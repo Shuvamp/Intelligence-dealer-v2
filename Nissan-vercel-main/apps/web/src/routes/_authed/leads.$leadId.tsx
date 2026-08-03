@@ -7,7 +7,7 @@ import {
   Phone, MessageCircle, Mail, Image as ImageIcon,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { addLeadMessage, getLead, getSalesTeam, updateLeadStage, assignLead } from '#/lib/leads'
+import { getLead, getSalesTeam, updateLeadStage, assignLead } from '#/lib/leads'
 import { runFollowup, type FollowupResult } from '#/lib/followup'
 import { sendWhatsAppMessage, type WhatsAppSendResult } from '#/lib/whatsapp'
 import { runRescore } from '#/lib/rescore'
@@ -55,6 +55,7 @@ function BackBar() {
 function LeadDetailPage() {
   const data = Route.useLoaderData() as { detail: LeadDetail | null; team: Array<SalesMember> }
   const { detail, team } = data
+  const [whatsAppDraft, setWhatsAppDraft] = useState('')
   // router is used by the WhatsApp inbound-reply effect below to refresh the page.
   // (navigate/close from the old drawer version are gone — this is now a full page
   // with a BackBar link, not a slide-over.)
@@ -137,10 +138,12 @@ function LeadDetailPage() {
               phone={detail.customer?.phone ?? null}
               email={detail.customer?.email ?? null}
               customerName={lead.customer_name}
+              onDraftReady={setWhatsAppDraft}
             />
             <WhatsAppSendCard
               leadId={lead.id}
               messages={detail.messages}
+              draftMessage={whatsAppDraft}
             />
             <MessagesPanel detail={detail} />
           </div>
@@ -403,11 +406,13 @@ function FollowupCard({
   phone,
   email,
   customerName,
+  onDraftReady,
 }: {
   leadId: string
   phone: string | null
   email: string | null
   customerName: string | null
+  onDraftReady: (message: string) => void
 }) {
   const router = useRouter()
   const [running, setRunning] = useState(false)
@@ -423,23 +428,11 @@ function FollowupCard({
     setActiveStep(FOLLOWUP_NODES.length)
     setResult(res)
     setRunning(false)
+    if (res.message) onDraftReady(res.message)
     toast.success(`Follow-up ready: ${(res.action_type ?? 'none').toUpperCase()}`, {
       description: res.assignee_notified ? 'Assignee notified · logged to timeline' : 'Logged to timeline',
     })
-    // Phase 2: persist the drafted message so it survives a reload — it used
-    // to only live in this component's React state (PHASE_02 gap analysis).
-    if (res.message) {
-      const reco = recommendedChannel(res)
-      void addLeadMessage({
-        data: {
-          lead_id: leadId,
-          channel: reco === 'call' ? 'call_note' : reco === 'email' ? 'email' : 'whatsapp',
-          body: res.message,
-          source: 'agent',
-        },
-      })
-    }
-    void router.invalidate() // surface the new NBA event in the timeline + the saved message
+    void router.invalidate() // surface the new NBA event in the timeline
   }
 
   // Fallback for when the SSE stream can't connect (e.g. agent API unreachable
@@ -669,24 +662,22 @@ const MEDIA_LABELS: Record<WaMediaType, string> = { image: 'Image', video: 'Vide
 
 function WhatsAppSendCard({
   leadId,
-  messages,
+  draftMessage,
 }: {
   leadId: string
-  messages: Array<import('#/lib/types').LeadMessage>
+  draftMessage: string
 }) {
-  const priorDraft = messages.find(
-    (m) => m.channel === 'whatsapp' && m.source === 'agent' && m.direction === 'outbound',
-  )?.body ?? ''
-
-  const [text, setText] = useState(priorDraft)
+  const [text, setText] = useState(draftMessage)
   const [userEdited, setUserEdited] = useState(false)
   const [sending, setSending] = useState(false)
 
-  // When the Follow-up Agent generates a new draft (router invalidates → messages prop updates),
-  // auto-fill the textarea only if the rep hasn't started typing their own message.
+  // Auto-fill the WhatsApp composer whenever the Follow-up Agent drafts a new message.
   useEffect(() => {
-    if (!userEdited && priorDraft) setText(priorDraft)
-  }, [priorDraft]) // eslint-disable-line react-hooks/exhaustive-deps
+    if (draftMessage) {
+      setText(draftMessage)
+      setUserEdited(false)
+    }
+  }, [draftMessage])
   const [result, setResult] = useState<WhatsAppSendResult | null>(null)
   const [liveStatus, setLiveStatus] = useState<string | null>(null)
 
@@ -710,22 +701,13 @@ function WhatsAppSendCard({
     setUploadedName(null)
     setMediaUrl('')
     try {
-      const base64 = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader()
-        reader.onload = () => {
-          const result = reader.result as string
-          // Strip the data URL prefix (data:image/jpeg;base64,...)
-          resolve(result.split(',')[1] ?? '')
-        }
-        reader.onerror = reject
-        reader.readAsDataURL(file)
-      })
       const agentUrl =
         (import.meta.env.VITE_AGENT_API_URL as string | undefined) ?? 'http://localhost:8000'
-      const res = await fetch(`${agentUrl}/upload`, {
+      const form = new FormData()
+      form.append('file', file)
+      const res = await fetch(`${agentUrl}/whatsapp/upload`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ filename: file.name, data: base64, mimetype: file.type }),
+        body: form,
       })
       if (!res.ok) throw new Error(`Upload failed: ${res.status}`)
       const json = (await res.json()) as { url: string; filename: string }
@@ -1124,6 +1106,7 @@ function StageStepper({
 
 function KeyFacts({ detail }: { detail: LeadDetail }) {
   const { lead } = detail
+  const phone = detail.customer?.phone ?? null
   const SourceIcon = SOURCE_META[lead.source].icon
 
   const timelineLabel =
@@ -1188,6 +1171,14 @@ function KeyFacts({ detail }: { detail: LeadDetail }) {
     { label: 'Test drive', value: lead.test_drive_required ? 'Requested' : '—' },
     { label: 'Buy timeline', value: timelineLabel ?? '—' },
     { label: 'Preferred contact', value: lead.contact_medium ?? '—' },
+    {
+      label: 'Phone number',
+      value: phone ? (
+        <a className="font-medium text-foreground transition hover:text-primary" href={`tel:${phone}`}>
+          {phone}
+        </a>
+      ) : '—',
+    },
     ...(lead.financing ? [{ label: 'Financing', value: FINANCING_LABEL[lead.financing] ?? lead.financing }] : []),
     ...(lead.purchase_reason ? [{ label: 'Purchase reason', value: REASON_LABEL[lead.purchase_reason] ?? lead.purchase_reason }] : []),
     ...(lead.nissan_relationship ? [{ label: 'Nissan history', value: RELATIONSHIP_LABEL[lead.nissan_relationship] ?? lead.nissan_relationship }] : []),

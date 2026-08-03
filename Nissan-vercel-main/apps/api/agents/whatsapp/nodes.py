@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 _data = WhatsAppData()
 
 
-def _provider_for_tenant(tenant_id: str):
+async def _provider_for_tenant(tenant_id: str):
     """Prefer the tenant's UI-connected creds (channel_store) over env.
 
     When the tenant connected WhatsApp from the Channels page, page_id holds the
@@ -30,7 +30,7 @@ def _provider_for_tenant(tenant_id: str):
     try:
         from app.services import channel_store  # app pkg is on sys.path alongside agents
 
-        row = channel_store.get(tenant_id, "whatsapp")
+        row = await channel_store.get(tenant_id, "whatsapp")
         if row and row.get("status") == "connected" and row.get("access_token") and row.get("page_id"):
             return MetaWhatsAppProvider(
                 access_token=row["access_token"], phone_number_id=row["page_id"]
@@ -57,11 +57,18 @@ async def send_message_node(state: WhatsAppState) -> dict:
         return {"wamid": None, "provider_used": "none"}
 
     lead = state["lead"]
-    # Normalise to E.164: strip spaces, dashes, dots — Meta requires +CCNUMBER
+    # Normalise to E.164 for the dealer's Indian numbers.
+    # Customers are stored as 10-digit mobiles, so send them as +91XXXXXXXXXX.
     raw_phone = lead.get("phone") or ""
-    phone = "+" + "".join(c for c in raw_phone if c.isdigit()) if raw_phone else ""
-    if raw_phone and not phone.startswith("+"):
-        phone = raw_phone  # already clean
+    digits = "".join(c for c in raw_phone if c.isdigit())
+    if raw_phone.startswith("+") and digits:
+        phone = raw_phone
+    elif len(digits) == 10:
+        phone = f"+91{digits}"
+    elif len(digits) == 12 and digits.startswith("91"):
+        phone = f"+{digits}"
+    else:
+        phone = f"+{digits}" if digits else ""
     message = state.get("message_text", "").strip()
     attachment_id = state.get("attachment_id")
     media_url = state.get("media_url")
@@ -77,7 +84,7 @@ async def send_message_node(state: WhatsAppState) -> dict:
         errors.append("send_failed:empty_message")
         return {"wamid": None, "provider_used": "none", "errors": errors}
 
-    provider = _provider_for_tenant(state.get("tenant_id", ""))
+    provider = await _provider_for_tenant(state.get("tenant_id", ""))
     provider_name = type(provider).__name__.replace("WhatsAppProvider", "").lower()
 
     async def _send(p) -> dict:
