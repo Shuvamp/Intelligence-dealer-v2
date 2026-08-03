@@ -5,13 +5,13 @@
  * FastAPI derives tenant_id from this token server-side (app/auth.py); it is
  * never sent as a client-supplied parameter.
  */
-import { createServerFn } from '@tanstack/react-start'
-import { getSupabaseServerClient } from './supabase.server'
+import { createServerFn, createServerOnlyFn } from '@tanstack/react-start'
 
 const AGENT_BASE =
   (import.meta.env.VITE_AGENT_API_URL as string | undefined) ?? 'http://localhost:8000'
 
-export async function agentFetch(path: string, init?: RequestInit): Promise<Response> {
+export const agentFetch = createServerOnlyFn(async function agentFetch(path: string, init?: RequestInit): Promise<Response> {
+  const { getSupabaseServerClient } = await import('./supabase.server')
   const supabase = getSupabaseServerClient()
   const {
     data: { session },
@@ -30,7 +30,7 @@ export async function agentFetch(path: string, init?: RequestInit): Promise<Resp
       Authorization: `Bearer ${session.access_token}`,
     },
   })
-}
+})
 
 /**
  * For the rare direct browser → FastAPI calls that can't attach a header
@@ -40,6 +40,7 @@ export async function agentFetch(path: string, init?: RequestInit): Promise<Resp
  */
 export const getAgentAccessToken = createServerFn({ method: 'GET' }).handler(
   async (): Promise<string> => {
+    const { getSupabaseServerClient } = await import('./supabase.server')
     const supabase = getSupabaseServerClient()
     const {
       data: { session },

@@ -20,7 +20,7 @@ SUPABASE_SERVICE_KEY: str = os.getenv("SUPABASE_SERVICE_KEY", "")
 # Supabase clients from the caller's own JWT (see app/auth.py, app/supabase_client.py).
 # Never used for privileged access; SUPABASE_SERVICE_KEY remains the only key that
 # bypasses RLS, and its use is now restricted to explicitly-justified call sites.
-SUPABASE_ANON_KEY: str = os.getenv("SUPABASE_ANON_KEY", "")
+SUPABASE_ANON_KEY: str = os.getenv("SUPABASE_ANON_KEY", os.getenv("VITE_SUPABASE_ANON_KEY", ""))
 SUPABASE_JWT_SECRET: str = os.getenv("SUPABASE_JWT_SECRET", "")
 SUPABASE_POSTERS_BUCKET: str = os.getenv("SUPABASE_POSTERS_BUCKET", "posters")
 SUPABASE_VIDEOS_BUCKET: str = os.getenv("SUPABASE_VIDEOS_BUCKET", "videos")
