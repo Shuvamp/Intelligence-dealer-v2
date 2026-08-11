@@ -195,6 +195,8 @@ def build_poster_prompt(
 
     _layout_zones(has_logo, has_logo2, car_image_count),
 
+    f'Headline text — render this exact wording in the upper section, verbatim, no paraphrasing: "{big_text}"',
+
     "The final image should resemble a professionally designed Nissan India advertising campaign similar to premium festival, lifestyle, family, seasonal, awareness or promotional campaigns.",
 
     "PRIMARY FOCUS:",

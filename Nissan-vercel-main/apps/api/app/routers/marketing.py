@@ -692,8 +692,14 @@ def _generate_voice_content(slots: dict, auth: AuthContext) -> VoiceGenerationRe
     poster_prompt: Optional[str] = None
     try:
         images = _fetch_selected_media(slots.get("selected_media_url"))
+        # Include the user's own description in the theme text too, not just
+        # `kind` — festive_scene() keys off occasion words like "independence"
+        # or "diwali", which a category like "Brand Awareness Campaign" never
+        # contains, so the actual described occasion would otherwise never
+        # match and the background silently fell back to a generic showroom.
+        occasion = f"{slots.get('message') or ''} {slots.get('kind') or ''}".strip()
         poster_prompt = build_poster_prompt(
-            kind="voice", theme=slots.get("kind") or "", headline=copy.get("headline") or "",
+            kind="voice", theme=occasion, headline=copy.get("headline") or "",
             vehicle=vehicle, offer=slots.get("notes"), channel=slots.get("channel") or "instagram",
             car_image_count=len(images),
             instructions=None if slots.get("message_auto") else slots.get("message"),
