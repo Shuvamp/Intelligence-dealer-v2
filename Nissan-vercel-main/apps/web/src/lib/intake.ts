@@ -1,4 +1,5 @@
 import { createServerFn } from '@tanstack/react-start'
+import { agentFetchJson } from './agent-client'
 
 export interface LeadInput {
   name: string
@@ -26,6 +27,9 @@ interface IntakeResult {
   lead: { id: string; customer_name: string; source: string }
 }
 
+// Public, unauthenticated website enquiry form (routes/enquire.tsx) — no
+// session to attach, so this always lands on the single dealer tenant this
+// backend instance serves (FastAPI's ABC_TENANT_ID, see main.py).
 export const submitLead = createServerFn({ method: 'POST' })
   .validator((data: LeadInput) => data)
   .handler(async ({ data }) => {
@@ -46,4 +50,20 @@ export const submitLead = createServerFn({ method: 'POST' })
       throw new Error(err.error ?? 'Failed to submit lead')
     }
     return res.json() as Promise<IntakeResult>
+  })
+
+// Authenticated internal "Add lead" page (routes/_authed/leads.new.tsx) —
+// runs the same intake pipeline against the CALLER's own tenant (FastAPI
+// derives it from the session token, app/auth.py), not the fixed public-form
+// tenant submitLead() above always uses. Staff-added leads previously went
+// through submitLead()/POST /intake/leads, so they silently landed outside
+// whatever tenant the dashboard's RLS-scoped query reads.
+export const submitLeadAuthed = createServerFn({ method: 'POST' })
+  .validator((data: LeadInput) => data)
+  .handler(async ({ data }) => {
+    return agentFetchJson<IntakeResult>('/leads', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    })
   })

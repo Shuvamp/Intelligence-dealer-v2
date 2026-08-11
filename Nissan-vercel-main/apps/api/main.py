@@ -838,12 +838,15 @@ async def validate_and_score(body: ValidateLeadRequest):
     }
 
 
-@app.post("/intake/leads")
-async def intake_lead(body: IntakeLeadRequest):
+async def _create_lead_via_pipeline(body: IntakeLeadRequest, tenant_id: str, location_id: str) -> dict:
+    """Runs the validate->normalize->score->assign pipeline and persists the
+    result for a given tenant/location. Shared by the public website intake
+    form (fixed dealer, no session) and the authenticated internal "Add lead"
+    page (caller's own tenant, see /leads below)."""
     raw_lead = body.model_dump()
     deps = NodeDeps(
         supabase_url=SUPABASE_URL,
-        tenant_id=ABC_TENANT_ID,
+        tenant_id=tenant_id,
         anthropic_key=os.getenv("ANTHROPIC_API_KEY"),
     )
 
@@ -881,14 +884,14 @@ async def intake_lead(body: IntakeLeadRequest):
             # enquiry_count incremented + a lead_interactions record (both
             # already done by lead_validator) — its existing score/assignment
             # are left as-is, not overwritten by this submission's results.
-            resolved = await _resolve_assignee(client, ABC_TENANT_ID, assignment)
+            resolved = await _resolve_assignee(client, tenant_id, assignment)
             assigned_user_id = resolved["id"]
             if resolved["name"]:
                 assignee_name = resolved["name"]
             await client.patch(
                 f"/rest/v1/leads?id=eq.{lead_id}",
                 json={
-                    "location_id": LOC_VEL_ID,
+                    "location_id": location_id,
                     "score": scoring["score"],
                     "score_value": scoring["score_value"],
                     "score_reasons": scoring.get("reasons") or [],
@@ -941,7 +944,7 @@ async def intake_lead(body: IntakeLeadRequest):
     # fire-and-forget create_task.
     await bus.publish(DomainEvent(
         type=EventType.LEAD_ASSIGNED,
-        tenant_id=ABC_TENANT_ID,
+        tenant_id=tenant_id,
         lead_id=lead_id,
         payload={"customer_name": normalized["name"]},
         source="intake",
@@ -969,6 +972,24 @@ async def intake_lead(body: IntakeLeadRequest):
         "scoring": scoring,
         "assignment": assignment,
     }
+
+
+@app.post("/intake/leads")
+async def intake_lead(body: IntakeLeadRequest):
+    """Public, unauthenticated website/social lead-capture form — always lands
+    on the single dealer tenant this backend instance serves (see ABC_TENANT_ID
+    above). Not for the authenticated in-app "Add lead" page — use /leads."""
+    return await _create_lead_via_pipeline(body, ABC_TENANT_ID, LOC_VEL_ID)
+
+
+@app.post("/leads")
+async def create_lead(body: IntakeLeadRequest, auth: AuthContext = Depends(get_current_user)):
+    """Authenticated "Add lead" page (apps/web routes/_authed/leads.new.tsx).
+    Runs the same intake pipeline as /intake/leads but against the CALLER's
+    own tenant — previously this page posted to /intake/leads, which always
+    wrote to the fixed public-form tenant, so staff-added leads silently
+    landed outside whatever tenant the dashboard's RLS-scoped query reads."""
+    return await _create_lead_via_pipeline(body, auth.tenant_id, LOC_VEL_ID)
 
 
 @app.get("/intake/stream")

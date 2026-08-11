@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { createFileRoute, useNavigate } from '@tanstack/react-router'
 import { ArrowLeft, UserPlus, Loader2, CheckCircle2 } from 'lucide-react'
-import { submitLead } from '#/lib/intake'
+import { submitLeadAuthed } from '#/lib/intake'
 import { Button } from '#/components/ui/kit'
 import { cn } from '#/lib/utils'
 
@@ -84,7 +84,7 @@ function AddLeadPage() {
     setError('')
     setSubmitting(true)
     try {
-      await submitLead({
+      await submitLeadAuthed({
         data: {
           name: form.name.trim(),
           phone: form.phone.trim(),
