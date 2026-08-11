@@ -223,8 +223,19 @@ def _classify_vehicle(text: str) -> Optional[str]:
     return None
 
 
-def _extract_fallback(utterance: str, today: str, known_slots: dict, pending_slot: Optional[str] = None) -> dict:
-    """Rule-based extractor — no LLM key needed, never breaks the conversation (spec §8)."""
+def _extract_fallback(
+    utterance: str,
+    today: str,
+    known_slots: dict,
+    pending_slot: Optional[str] = None,
+    overwrite: bool = False,
+) -> dict:
+    """Rule-based extractor — no LLM key needed, never breaks the conversation (spec §8).
+
+    `overwrite` allows replacing an already-set `pending_slot` value — used
+    only when the user is revising the poster description during "confirming"
+    (see _extract_node), never during initial collection (there, re-stating
+    an already-known field should be a no-op, not a silent overwrite)."""
     out: dict = {}
 
     kind = _classify_kind(utterance)
@@ -250,7 +261,7 @@ def _extract_fallback(utterance: str, today: str, known_slots: dict, pending_slo
     elif (
         pending_slot in ("message", "vehicle")
         and pending_slot not in out
-        and not known_slots.get(pending_slot)
+        and (overwrite or not known_slots.get(pending_slot))
     ):
         # Nothing more specific matched — the raw utterance IS the answer to
         # whichever free-text question is currently pending (spec §8's final
@@ -258,6 +269,8 @@ def _extract_fallback(utterance: str, today: str, known_slots: dict, pending_slo
         trimmed = (utterance or "").strip()
         if trimmed:
             out[pending_slot] = trimmed
+            if pending_slot == "message":
+                out["message_auto"] = False  # an explicit description supersedes any earlier "you decide"
 
     return out
 
@@ -460,13 +473,23 @@ def _review_decision_node(state: VoiceState) -> VoiceState:
 def _extract_node(state: VoiceState) -> VoiceState:
     utterance = state["utterance"]
     slots = dict(state["slots"])
+    prior_status = state["prior_status"]
     # Which question the user is answering THIS turn — the first slot still
     # missing as of the start of the turn, before this turn's extraction.
-    # Only meaningful while genuinely collecting: during "confirming" the
-    # utterance is a yes/no answer to the summary, not slot data, even if
-    # (defensively) a required slot was somehow left unfilled upstream.
     pending = _missing(slots)
-    pending_slot = pending[0] if pending and state["prior_status"] == "collecting" else None
+    revising_message = False
+    if pending and prior_status == "collecting":
+        pending_slot: Optional[str] = pending[0]
+    elif prior_status == "confirming" and not is_affirmative(utterance):
+        # Not yes (and not negative — that already short-circuited to "cancel"
+        # in _check_node) — the user is reacting to the summary with something
+        # else, almost always wanting to change the poster description before
+        # confirming. Feed it in as a `message` revision instead of silently
+        # discarding it and re-showing the identical, now-stale summary.
+        pending_slot = "message"
+        revising_message = True
+    else:
+        pending_slot = None
 
     extracted: dict = {}
     if utterance.strip():
@@ -478,8 +501,12 @@ def _extract_node(state: VoiceState) -> VoiceState:
         # overrides what the LLM already found, only fills remaining gaps.
         # This is also what fires the conversation forward when there's no
         # LLM key at all (extracted starts empty in that case).
-        for k, v in _extract_fallback(utterance, state["today"], {**slots, **extracted}, pending_slot).items():
+        for k, v in _extract_fallback(
+            utterance, state["today"], {**slots, **extracted}, pending_slot, overwrite=revising_message
+        ).items():
             extracted.setdefault(k, v)
+        if revising_message and "message" in extracted:
+            extracted["message_auto"] = False
 
     # Merge — never let a previously-filled slot regress to empty (`extracted`
     # only ever contains truthy values, so this is a safe shallow merge).

@@ -89,6 +89,23 @@ def test_confirming_stays_confirming_without_affirmative():
     assert result.status == "confirming"
 
 
+def test_confirming_non_affirmative_revises_the_message():
+    # Production bug repro: user reaches "confirming" with an auto-generated
+    # message, then tries to describe the poster instead of just saying yes —
+    # the description must actually be captured (and the summary regenerated
+    # to reflect it), not silently discarded with the identical reply.
+    slots = {
+        **EMPTY_SLOTS, "kind": "Brand Awareness Campaign", "vehicle": "Tekton",
+        "message_auto": True, "date": "2026-08-12", "end_date": "2026-08-14", "time": "10:00 a.m.",
+    }
+    description = "this car should have a city background and people walking, speaking about the brand"
+    result = va.run_turn(description, [], slots, "2026-08-11", "confirming")
+    assert result.status == "confirming"
+    assert result.slots["message"] == description
+    assert result.slots["message_auto"] is False
+    assert description in result.reply_text
+
+
 def test_confirming_with_missing_slot_does_not_misfile_yes_as_slot_data():
     # Defensive: even if a required slot were somehow left unfilled while
     # already "confirming" (shouldn't happen via normal turns), an affirmative
