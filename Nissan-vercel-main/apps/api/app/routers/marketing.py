@@ -2,6 +2,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile, File
 from pydantic import BaseModel
 from typing import Optional
 from pathlib import Path
+from datetime import datetime, timezone
+import asyncio
 import base64
 import logging
 import mimetypes
@@ -12,8 +14,9 @@ import httpx
 from app.auth import AuthContext, get_current_user
 from app.rate_limit import limiter
 from app import storage
-from app.config import CALENDARIFIC_API_KEY, SUPABASE_POSTERS_BUCKET, SUPABASE_VIDEOS_BUCKET
+from app.config import CALENDARIFIC_API_KEY, SUPABASE_POSTERS_BUCKET, SUPABASE_VIDEOS_BUCKET, SUPABASE_URL
 from app.poster_prompt import build_poster_prompt
+from app.supabase_client import rls_headers
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +31,8 @@ from app.agents.campaign_planning import campaign_planning_agent
 from app.agents.brand_compliance import compliance_agent
 from app.agents.marketing_copilot import copilot_agent
 from app.agents.publishing import publishing_agent
+from app.agents.voice_assistant import derive_vehicle, generate_voice_copy, run_turn
+from app.routers.publish import publish as publish_channels, PublishRequest as ChannelPublishRequest
 
 router = APIRouter()
 
@@ -602,6 +607,257 @@ async def poster_upload(
     path = _save_poster(req, contents, save_ext)
     logger.info("[poster:upload] kind=%s saved → %s (%d bytes)", kind, path, len(contents))
     return PosterUploadResponse(path=path)
+
+
+# ── AI Voice Marketing Assistant (Agent 9) ────────────────────────────────────
+# Turn-by-turn voice Q&A → poster + copy. Poster only for v1 (content_type is
+# always "poster" — see docs/AI-VOICE-MARKETING-ASSISTANT.md for the spec this
+# implements, and app/agents/voice_assistant.py for the state machine).
+
+class VoiceTurnMessage(BaseModel):
+    role: str            # "assistant" | "user"
+    text: str
+
+class VoiceSlots(BaseModel):
+    content_type: str = "poster"
+    kind: Optional[str] = None
+    purpose: Optional[str] = None
+    message: Optional[str] = None
+    date: Optional[str] = None
+    end_date: Optional[str] = None
+    channel: Optional[str] = None
+    notes: Optional[str] = None
+
+class VoiceGenerationResult(BaseModel):
+    headline: str
+    subheadline: str
+    caption: str
+    hashtags: list[str]
+    cta: str
+    poster_url: Optional[str] = None
+    compliance: str = "unchecked"
+    compliance_flags: list[str] = []
+    post_id: Optional[str] = None
+    # Raw per-platform result from POST /api/publish, e.g.
+    # {"instagram": {"status": "success", "post_id": "..."}, "facebook": {"status": "skipped", "reason": "not_connected"}}
+    publish_results: Optional[dict] = None
+
+class VoiceTurnRequest(BaseModel):
+    session_id: str
+    utterance: str
+    history: list[VoiceTurnMessage] = []
+    slots: VoiceSlots
+    today: str
+    prior_status: str = "collecting"
+    # Echoed back from the previous turn's response once a poster has been
+    # generated — needed on the "reviewing" follow-up turns (publish/reject
+    # decision) since the turn contract is stateless (spec §5).
+    result: Optional[VoiceGenerationResult] = None
+
+class VoiceTurnResponse(BaseModel):
+    reply_text: str
+    slots: VoiceSlots
+    missing_slots: list[str]
+    status: str          # "collecting" | "confirming" | "reviewing" | "published" | "rejected" | "cancelled"
+    result: Optional[VoiceGenerationResult] = None
+
+
+def _generate_voice_content(slots: dict, auth: AuthContext) -> VoiceGenerationResult:
+    vehicle = derive_vehicle(slots.get("message"), slots.get("notes"))
+    copy = generate_voice_copy(slots, vehicle)
+
+    poster_url: Optional[str] = None
+    poster_prompt: Optional[str] = None
+    try:
+        poster_prompt = build_poster_prompt(
+            kind="voice", theme=slots.get("kind") or "", headline=copy.get("headline") or "",
+            vehicle=vehicle, offer=slots.get("notes"), channel=slots.get("channel") or "instagram",
+            mode="create",
+        )
+        result = gemini_image(poster_prompt, [])
+        if result:
+            b64, mime = result
+            ext = "png" if "png" in mime else "jpg"
+            poster_url = _save_poster(BannerRequest(kind="voice", title=(copy.get("headline") or "")[:80]),
+                                       base64.b64decode(b64), ext)
+    except Exception:
+        # Never hard-fail the turn over a poster failure — copy is still returned,
+        # the user can attach a poster manually via the existing /poster/upload flow.
+        logger.exception("[voice] poster generation failed — returning copy-only result")
+
+    compliance = compliance_agent.invoke({
+        "caption": copy.get("caption") or "", "hashtags": copy.get("hashtags") or [],
+        "offer": slots.get("notes"), "channel": slots.get("channel") or "instagram", "result": None,
+    })["result"]
+
+    post_id: Optional[str] = None
+    try:
+        resp = httpx.Client(base_url=SUPABASE_URL, timeout=15).post(
+            "/rest/v1/campaign_posts",
+            headers=rls_headers(auth.token),
+            json={
+                "id": str(uuid.uuid4()),
+                "tenant_id": auth.tenant_id,
+                "title": copy.get("headline"), "headline": copy.get("headline"),
+                "subheadline": copy.get("subheadline"), "caption": copy.get("caption"),
+                "cta": copy.get("cta"), "hashtags": copy.get("hashtags"),
+                "channel": slots.get("channel") or "instagram", "status": "draft",
+                "compliance": compliance.get("compliance"), "vehicle": vehicle,
+                "offer": slots.get("notes"), "poster_url": poster_url, "poster_prompt": poster_prompt,
+                "poster_provider": "gemini" if poster_url else None,
+                "rejection_reason": "; ".join(compliance.get("flags") or []) or None,
+                "kind": slots.get("kind"), "purpose": slots.get("purpose"), "source": "voice_assistant",
+                "created_by": auth.user_id,
+            },
+        )
+        if resp.status_code < 300:
+            rows = resp.json()
+            post_id = rows[0]["id"] if rows else None
+        else:
+            logger.warning("[voice] campaign_posts insert failed: %s %s", resp.status_code, resp.text[:300])
+    except Exception:
+        logger.exception("[voice] campaign_posts insert failed — returning generated content without a post_id")
+
+    return VoiceGenerationResult(
+        headline=copy.get("headline") or "", subheadline=copy.get("subheadline") or "",
+        caption=copy.get("caption") or "", hashtags=copy.get("hashtags") or [], cta=copy.get("cta") or "",
+        poster_url=poster_url, compliance=compliance.get("compliance") or "unchecked",
+        compliance_flags=compliance.get("flags") or [], post_id=post_id,
+    )
+
+
+def _patch_campaign_post(post_id: str, auth: AuthContext, fields: dict) -> None:
+    try:
+        resp = httpx.Client(base_url=SUPABASE_URL, timeout=15).patch(
+            "/rest/v1/campaign_posts",
+            headers={**rls_headers(auth.token), "Prefer": "return=minimal"},
+            params={"id": f"eq.{post_id}"},
+            json=fields,
+        )
+        if resp.status_code >= 300:
+            logger.warning("[voice] campaign_posts patch failed: %s %s", resp.status_code, resp.text[:300])
+    except Exception:
+        logger.exception("[voice] campaign_posts patch failed")
+
+
+def _get_campaign_post_status(post_id: str, auth: AuthContext) -> Optional[str]:
+    try:
+        resp = httpx.Client(base_url=SUPABASE_URL, timeout=15).get(
+            "/rest/v1/campaign_posts",
+            headers=rls_headers(auth.token),
+            params={"id": f"eq.{post_id}", "select": "status", "limit": "1"},
+        )
+        rows = resp.json() if resp.status_code < 300 else []
+        return rows[0]["status"] if rows else None
+    except Exception:
+        logger.exception("[voice] campaign_posts status lookup failed")
+        return None
+
+
+def _publish_voice_content(prior: VoiceGenerationResult, auth: AuthContext) -> VoiceGenerationResult:
+    """User approved the generated poster while reviewing — fan it out to every
+    connected channel via the real POST /api/publish (app/routers/publish.py).
+    Called in-process (same app), not a self-HTTP-call. That endpoint is
+    `async def`; this endpoint is sync (see voice_turn's docstring reasoning),
+    so it's run via asyncio.run() — safe here since FastAPI executes sync
+    `def` handlers in a worker thread with no event loop of its own.
+
+    Idempotency: if the client resends the same "yes, post it" turn (dropped
+    response, retry, etc.), re-publishing would post the same content twice to
+    real social accounts. Before publishing, re-check the row's current
+    status — if it's already "published", skip the fan-out entirely and
+    report success without posting again. This is a check-then-act guard, not
+    a transactional lock, so it doesn't cover truly concurrent duplicate
+    requests — but the client already disables the submit control while a
+    turn is in flight, so the actual risk this closes is a dropped-response
+    retry, not a race."""
+    if prior.post_id and _get_campaign_post_status(prior.post_id, auth) == "published":
+        logger.info("[voice] post %s already published — skipping duplicate publish", prior.post_id)
+        return prior.model_copy(update={"publish_results": {"_idempotent": {"status": "skipped", "reason": "already_published"}}})
+
+    pub_req = ChannelPublishRequest(
+        caption=prior.caption, image_url=prior.poster_url,
+        title=prior.headline, description=prior.subheadline, platforms=None,
+    )
+
+    async def _do_publish() -> dict:
+        return await publish_channels(pub_req, auth)
+
+    try:
+        publish_results = asyncio.run(_do_publish())
+    except Exception:
+        logger.exception("[voice] publish fan-out failed")
+        publish_results = {}
+
+    any_success = any(isinstance(r, dict) and r.get("status") == "success" for r in publish_results.values())
+    if prior.post_id:
+        _patch_campaign_post(prior.post_id, auth, {
+            "status": "published" if any_success else "approved",
+            "approved_by": auth.user_id,
+            "published_at": datetime.now(timezone.utc).isoformat() if any_success else None,
+        })
+
+    return prior.model_copy(update={"publish_results": publish_results})
+
+
+def _mark_voice_content_rejected(prior: Optional[VoiceGenerationResult], auth: AuthContext) -> None:
+    if prior and prior.post_id:
+        _patch_campaign_post(prior.post_id, auth, {"status": "rejected", "approved_by": auth.user_id})
+
+
+@router.post("/voice/turn", response_model=VoiceTurnResponse)
+@limiter.limit("20/minute")
+def voice_turn(request: Request, req: VoiceTurnRequest, auth: AuthContext = Depends(get_current_user)):
+    turn = run_turn(req.utterance, [m.model_dump() for m in req.history], req.slots.model_dump(), req.today, req.prior_status)
+
+    if turn.status == "ready":
+        # Generation just fired — settle into "reviewing" once the poster+copy
+        # are in hand, and ask for publish approval instead of the agent's own
+        # transient "creating your poster now" line.
+        result = _generate_voice_content(turn.slots, auth)
+        status = "reviewing"
+        reply_text = "Here's your poster — should I go ahead and post it to your connected channels?"
+    elif turn.status == "publish_requested":
+        if req.result:
+            result = _publish_voice_content(req.result, auth)
+            status = "published"
+            pub = result.publish_results or {}
+            if "_idempotent" in pub:
+                reply_text = "This one's already posted — no need to post it again!"
+            else:
+                successes = [p for p, r in pub.items() if r.get("status") == "success"]
+                blocked = {p: r.get("flags", []) for p, r in pub.items() if r.get("status") == "blocked"}
+                if successes:
+                    reply_text = f"Posted to {', '.join(successes)}!"
+                elif blocked:
+                    flag_text = "; ".join({f for flags in blocked.values() for f in flags}) or "brand guidelines"
+                    reply_text = (
+                        f"I couldn't post this — it doesn't meet brand guidelines ({flag_text}). "
+                        "The draft is saved so you can revise it."
+                    )
+                else:
+                    reply_text = (
+                        "I couldn't post — none of your channels are connected yet. The draft is saved, "
+                        "so you can publish it manually once a channel is connected."
+                    )
+        else:
+            # Defensive: client lost the generated result somehow (fresh page
+            # load mid-conversation) — nothing to publish.
+            result, status = None, "reviewing"
+            reply_text = "I've lost track of the generated poster — could you say that again?"
+    elif turn.status == "rejected":
+        _mark_voice_content_rejected(req.result, auth)
+        result, status, reply_text = req.result, "rejected", turn.reply_text
+    elif turn.status == "reviewing":
+        # Ambiguous reply to the publish question — keep showing the poster.
+        result, status, reply_text = req.result, "reviewing", turn.reply_text
+    else:
+        result, status, reply_text = None, turn.status, turn.reply_text
+
+    return VoiceTurnResponse(
+        reply_text=reply_text, slots=VoiceSlots(**turn.slots),
+        missing_slots=turn.missing_slots, status=status, result=result,
+    )
 
 
 # ── Marketing Copilot (Agent 8) ───────────────────────────────────────────────

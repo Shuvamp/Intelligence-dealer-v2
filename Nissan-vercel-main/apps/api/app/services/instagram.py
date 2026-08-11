@@ -11,6 +11,8 @@ from app.config import (
     FACEBOOK_APP_ID,
     FACEBOOK_APP_SECRET,
     FACEBOOK_REDIRECT_URI,
+    INSTAGRAM_APP_ID,
+    INSTAGRAM_APP_SECRET,
     META_API_VERSION,
 )
 
@@ -70,9 +72,13 @@ def consume_oauth_state(state: str) -> str | None:
     return tenant_id
 
 
-def build_oauth_url(state: str, redirect_uri: str | None = None) -> str:
+def build_oauth_url(state: str, redirect_uri: str | None = None, app_id: str | None = None) -> str:
+    """Instagram's own connect flow — exclusive to this module (Facebook has
+    its own separate build_oauth_url in app/services/facebook.py). Defaults to
+    INSTAGRAM_APP_ID (which itself falls back to FACEBOOK_APP_ID when no
+    dedicated Instagram app is configured)."""
     params = {
-        "client_id": FACEBOOK_APP_ID,
+        "client_id": app_id or INSTAGRAM_APP_ID,
         "redirect_uri": redirect_uri or FACEBOOK_REDIRECT_URI,
         "scope": ",".join(SCOPES),
         "response_type": "code",
@@ -82,13 +88,20 @@ def build_oauth_url(state: str, redirect_uri: str | None = None) -> str:
     return f"https://www.facebook.com/{META_API_VERSION}/dialog/oauth?{urlencode(params)}"
 
 
-async def exchange_code_for_token(code: str, redirect_uri: str | None = None) -> str:
+async def exchange_code_for_token(
+    code: str, redirect_uri: str | None = None,
+    app_id: str | None = None, app_secret: str | None = None,
+) -> str:
+    """Shared by both Facebook's callback (app/routers/facebook.py, via the
+    re-export below) and Instagram's (app/routers/auth.py) — each can run
+    through its own Meta app. Callers that don't override app_id/app_secret
+    keep the original shared-app behavior (defaults to the Facebook app)."""
     async with httpx.AsyncClient() as client:
         r = await client.get(
             f"https://graph.facebook.com/{META_API_VERSION}/oauth/access_token",
             params={
-                "client_id": FACEBOOK_APP_ID,
-                "client_secret": FACEBOOK_APP_SECRET,
+                "client_id": app_id or FACEBOOK_APP_ID,
+                "client_secret": app_secret or FACEBOOK_APP_SECRET,
                 "redirect_uri": redirect_uri or FACEBOOK_REDIRECT_URI,
                 "code": code,
             },
@@ -97,15 +110,19 @@ async def exchange_code_for_token(code: str, redirect_uri: str | None = None) ->
         return r.json()["access_token"]
 
 
-async def get_long_lived_token(short_token: str) -> str:
-    """Exchange 1-hour user token for a ~60-day long-lived token."""
+async def get_long_lived_token(
+    short_token: str, app_id: str | None = None, app_secret: str | None = None,
+) -> str:
+    """Exchange 1-hour user token for a ~60-day long-lived token. Shared
+    across Facebook/Instagram the same way exchange_code_for_token is —
+    see that docstring."""
     async with httpx.AsyncClient() as client:
         r = await client.get(
             f"https://graph.facebook.com/{META_API_VERSION}/oauth/access_token",
             params={
                 "grant_type": "fb_exchange_token",
-                "client_id": FACEBOOK_APP_ID,
-                "client_secret": FACEBOOK_APP_SECRET,
+                "client_id": app_id or FACEBOOK_APP_ID,
+                "client_secret": app_secret or FACEBOOK_APP_SECRET,
                 "fb_exchange_token": short_token,
             },
         )
@@ -130,8 +147,12 @@ async def get_facebook_pages(user_token: str) -> list[dict]:
         return pages
 
 
-async def get_token_debug_info(user_token: str) -> dict:
-    """Fetch token metadata + granted scopes from Meta debug endpoint."""
+async def get_token_debug_info(
+    user_token: str, app_id: str | None = None, app_secret: str | None = None,
+) -> dict:
+    """Fetch token metadata + granted scopes from Meta debug endpoint. Shared
+    across Facebook/Instagram the same way exchange_code_for_token is — see
+    that docstring."""
     import logging
     log = logging.getLogger(__name__)
     async with httpx.AsyncClient() as client:
@@ -145,7 +166,7 @@ async def get_token_debug_info(user_token: str) -> dict:
             f"https://graph.facebook.com/{META_API_VERSION}/debug_token",
             params={
                 "input_token": user_token,
-                "access_token": f"{FACEBOOK_APP_ID}|{FACEBOOK_APP_SECRET}",
+                "access_token": f"{app_id or FACEBOOK_APP_ID}|{app_secret or FACEBOOK_APP_SECRET}",
             },
         )
         me = me_r.json() if me_r.is_success else {"error": me_r.text}

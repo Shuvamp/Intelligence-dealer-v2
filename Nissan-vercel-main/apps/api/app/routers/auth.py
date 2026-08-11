@@ -28,9 +28,9 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from app.auth import AuthContext, get_current_user
 from app.config import (
     AUTH_REDIRECT_URI,
-    FACEBOOK_APP_ID,
-    FACEBOOK_APP_SECRET,
     FRONTEND_URL,
+    INSTAGRAM_APP_ID,
+    INSTAGRAM_APP_SECRET,
     LINKEDIN_REDIRECT_URI,
     META_API_VERSION,
 )
@@ -152,12 +152,17 @@ async def instagram_callback(
     try:
         # ── Step 1: exchange auth code for short-lived user token (~1 hour) ──
         logger.debug("[auth:step1] exchanging code for short-lived token")
-        short_token: str = await exchange_code_for_token(code, redirect_uri=AUTH_REDIRECT_URI)
+        short_token: str = await exchange_code_for_token(
+            code, redirect_uri=AUTH_REDIRECT_URI,
+            app_id=INSTAGRAM_APP_ID, app_secret=INSTAGRAM_APP_SECRET,
+        )
         logger.debug("[auth:step1] short token obtained")
 
         # ── Step 2: upgrade to long-lived user token (~60 days) ──────────
         logger.debug("[auth:step2] upgrading to long-lived token")
-        long_token: str = await get_long_lived_token(short_token)
+        long_token: str = await get_long_lived_token(
+            short_token, app_id=INSTAGRAM_APP_ID, app_secret=INSTAGRAM_APP_SECRET,
+        )
         logger.debug("[auth:step2] long-lived token obtained")
 
         # ── Step 3A: fetch Facebook User ID via GET /me ───────────────────

@@ -54,6 +54,11 @@ FACEBOOK_CONFIG_ID: str = os.getenv("FACEBOOK_CONFIG_ID", "")
 FACEBOOK_PAGE_REDIRECT_URI: str = os.getenv(
     "FACEBOOK_PAGE_REDIRECT_URI", "http://localhost:8000/api/facebook/callback"
 )
+# Instagram can run through its own, separate Meta app instead of sharing
+# FACEBOOK_APP_ID/SECRET — falls back to the Facebook app if unset, so this
+# stays optional (single shared app is the normal/default setup).
+INSTAGRAM_APP_ID: str = os.getenv("INSTAGRAM_APP_ID", FACEBOOK_APP_ID)
+INSTAGRAM_APP_SECRET: str = os.getenv("INSTAGRAM_APP_SECRET", FACEBOOK_APP_SECRET)
 FRONTEND_URL: str = os.getenv("FRONTEND_URL", "http://localhost:5173")
 # Comma-separated CORS allow-list. Falls back to FRONTEND_URL alone if unset —
 # never falls back to "*". See main.py's CORSMiddleware setup.

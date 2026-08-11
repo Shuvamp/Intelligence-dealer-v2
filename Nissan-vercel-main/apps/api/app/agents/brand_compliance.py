@@ -3,7 +3,10 @@ from typing import TypedDict, Optional
 from langgraph.graph import StateGraph, END
 
 _COMPETITORS = ["maruti", "suzuki", "hyundai", "tata", "honda", "toyota", "ford", "mahindra"]
-_CHANNEL_MAX_LEN = {"instagram": 2200, "facebook": 63206, "google_business": 1500, "whatsapp": 1000}
+_CHANNEL_MAX_LEN = {
+    "instagram": 2200, "facebook": 63206, "google_business": 1500, "whatsapp": 1000,
+    "linkedin": 3000, "youtube": 5000,
+}
 
 
 class ComplianceState(TypedDict):

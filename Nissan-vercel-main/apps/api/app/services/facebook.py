@@ -14,7 +14,7 @@ from urllib.parse import urlencode
 
 import httpx
 
-from app.config import FACEBOOK_APP_ID, FACEBOOK_PAGE_REDIRECT_URI, META_API_VERSION
+from app.config import FACEBOOK_APP_ID, FACEBOOK_CONFIG_ID, FACEBOOK_PAGE_REDIRECT_URI, META_API_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -39,18 +39,28 @@ SCOPES = ("pages_show_list", *REQUIRED_PAGE_SCOPES)
 
 
 def build_oauth_url(state: str, redirect_uri: str | None = None) -> str:
-    """Classic Facebook Login dialog with a raw `scope` list — same as
-    Instagram's build_oauth_url. Requests Page permissions directly instead of
-    routing through a Meta-side config_id (which renders the business
-    asset-sharing UI)."""
+    """Facebook Login for Business (config_id) when FACEBOOK_CONFIG_ID is set —
+    permissions are bundled server-side in that Configuration (Meta Developer
+    Console → App → Facebook Login for Business), and `scope` is omitted
+    since Meta ignores/rejects it alongside config_id. This is the flow that
+    actually prompts the user to pick a Page as a shared asset.
+
+    Falls back to the classic scope-based dialog (same as Instagram's
+    build_oauth_url) when no config_id is configured — Meta still grants the
+    permissions, but the picker that hands over a specific Page never
+    appears, which is exactly the "no Page found" failure mode this was
+    written to fix."""
     params = {
         "client_id": FACEBOOK_APP_ID,
         "redirect_uri": redirect_uri or FACEBOOK_PAGE_REDIRECT_URI,
-        "scope": ",".join(SCOPES),
         "response_type": "code",
         "state": state,
         "auth_type": "reauthenticate",  # always ask for credentials — enables account switching
     }
+    if FACEBOOK_CONFIG_ID:
+        params["config_id"] = FACEBOOK_CONFIG_ID
+    else:
+        params["scope"] = ",".join(SCOPES)
     return f"https://www.facebook.com/{META_API_VERSION}/dialog/oauth?{urlencode(params)}"
 
 
