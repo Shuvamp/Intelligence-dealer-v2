@@ -72,6 +72,19 @@ export function VoiceAssistantWidget() {
   const voiceSessionRef = useRef<VoiceSession | null>(null)
   const statusRef = useRef(status)
   statusRef.current = status
+  // Voice-driven turns chain through callbacks (speak's onDone -> startListening
+  // -> SpeechRecognition's onFinal -> submitUtterance) that get created once and
+  // fire later, asynchronously — by closure rules they'd otherwise keep reading
+  // whatever `slots`/`history`/`result` were at the moment that chain was first
+  // set up, not the latest values after later re-renders. Refs sidestep that,
+  // same reasoning as statusRef above. Typed answers don't need this (each send
+  // is a fresh event handler off the latest render) but reuse the same path.
+  const slotsRef = useRef(slots)
+  slotsRef.current = slots
+  const historyRef = useRef(history)
+  historyRef.current = history
+  const resultRef = useRef(result)
+  resultRef.current = result
   const openRef = useRef(open)
   openRef.current = open
   const greetedRef = useRef(false)
@@ -190,18 +203,23 @@ export function VoiceAssistantWidget() {
     setListening(false)
   }
 
-  // `slotsOverride` lets a caller that just changed slots (e.g. picking a
-  // Media Library photo) submit the turn with those slots immediately —
-  // `setSlots` doesn't apply synchronously, so reading the `slots` state
-  // variable right after calling it would resend the stale, pre-update value.
+  // Reads slots/history/result from refs, not the closed-over state variables
+  // — voice-driven turns run through a callback chain (see refs above) set up
+  // once per assistant reply and invoked later, so those variables would
+  // otherwise still hold whatever they were on the turn that chain started
+  // from, silently discarding every turn's progress after the first spoken
+  // answer. `slotsOverride` additionally lets a caller that just changed
+  // slots this same tick (e.g. picking a Media Library photo) submit with
+  // that exact value immediately, since even slotsRef.current won't reflect
+  // a setSlots call until after the next render.
   const submitUtterance = async (utterance: string, slotsOverride?: VoiceSlots) => {
     const trimmed = utterance.trim()
     if (!trimmed || submitting) return
     setError(null)
     setSubmitting(true)
-    const nextHistory = [...history, { role: 'user' as const, text: trimmed }]
+    const nextHistory = [...historyRef.current, { role: 'user' as const, text: trimmed }]
     setHistory(nextHistory)
-    const effectiveSlots = slotsOverride ?? slots
+    const effectiveSlots = slotsOverride ?? slotsRef.current
     try {
       const res = await runVoiceTurn({
         data: {
@@ -211,7 +229,7 @@ export function VoiceAssistantWidget() {
           slots: effectiveSlots,
           today: new Date().toISOString().slice(0, 10),
           prior_status: statusRef.current,
-          result,
+          result: resultRef.current,
         },
       })
       setSlots(res.slots)

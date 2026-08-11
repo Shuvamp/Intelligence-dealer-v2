@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { createFileRoute, useNavigate } from '@tanstack/react-router'
+import { createFileRoute, useNavigate, useRouter } from '@tanstack/react-router'
 import { ArrowLeft, UserPlus, Loader2, CheckCircle2 } from 'lucide-react'
 import { submitLeadAuthed } from '#/lib/intake'
 import { Button } from '#/components/ui/kit'
@@ -54,6 +54,7 @@ const SELECT = `${INPUT} cursor-pointer`
 
 function AddLeadPage() {
   const navigate = useNavigate()
+  const router = useRouter()
   const [submitting, setSubmitting] = useState(false)
   const [done, setDone] = useState(false)
   const [error, setError] = useState('')
@@ -97,6 +98,11 @@ function AddLeadPage() {
           city: form.city.trim() || undefined,
         },
       })
+      // The leads list route caches its loader data for 60s (router.tsx
+      // defaultStaleTime) — without this, navigating back to /leads right
+      // after creating one serves the pre-creation snapshot and the new
+      // lead appears to just not show up until the cache happens to expire.
+      await router.invalidate()
       setDone(true)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create lead.')
