@@ -74,9 +74,11 @@ _DURATION_RE = re.compile(r"\bfor (\d+)\s*(day|week)s?\b", re.I)
 _WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 
 _KIND_KEYWORDS: list[tuple[str, list[str]]] = [
-    ("Vehicle Promotion", [m.lower() for m in VEHICLE_MODELS] + ["test drive", "new car", "launch"]),
+    ("Vehicle Promotion", [m.lower() for m in VEHICLE_MODELS]
+        + ["test drive", "new car", "launch", "vehicle promotion"]),
     ("Service Promotion", ["service", "maintenance", "repair", "amc", "checkup", "check-up"]),
-    ("Festival Campaign", ["diwali", "pongal", "christmas", "eid", "new year", "navratri", "holi", "onam"]),
+    ("Festival Campaign", ["diwali", "pongal", "christmas", "eid", "new year", "navratri", "holi",
+        "onam", "festival"]),
     ("Seasonal Campaign", ["monsoon", "summer", "winter", "season", "rainy"]),
     ("Event Campaign", ["event", "expo", "meet", "showcase", "exhibition"]),
     ("Brand Awareness Campaign", ["brand", "awareness"]),
@@ -239,6 +241,13 @@ def _extract_llm(utterance: str, history: list, slots: dict, today: str) -> Opti
 
 _ISO_DATE_FULL_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
+# Case-insensitive lookup back to the canonical KIND_LIST/PURPOSE_LIST casing —
+# the LLM often echoes the user's own casing (e.g. "vehicle promotion") rather
+# than the exact list casing ("Vehicle Promotion"), so an exact-match check
+# would silently drop an otherwise-correct answer.
+_KIND_LOOKUP = {k.lower(): k for k in KIND_LIST}
+_PURPOSE_LOOKUP = {p.lower(): p for p in PURPOSE_LIST}
+
 
 def _validate_extracted(data: Optional[dict]) -> dict:
     """Post-call validation per spec §7 — drop anything outside the closed sets."""
@@ -249,10 +258,12 @@ def _validate_extracted(data: Optional[dict]) -> dict:
         return {}
 
     out: dict = {}
-    if slots_in.get("kind") in KIND_LIST:
-        out["kind"] = slots_in["kind"]
-    if slots_in.get("purpose") in PURPOSE_LIST:
-        out["purpose"] = slots_in["purpose"]
+    kind_val = slots_in.get("kind")
+    if isinstance(kind_val, str) and kind_val.strip().lower() in _KIND_LOOKUP:
+        out["kind"] = _KIND_LOOKUP[kind_val.strip().lower()]
+    purpose_val = slots_in.get("purpose")
+    if isinstance(purpose_val, str) and purpose_val.strip().lower() in _PURPOSE_LOOKUP:
+        out["purpose"] = _PURPOSE_LOOKUP[purpose_val.strip().lower()]
     if isinstance(slots_in.get("message"), str) and slots_in["message"].strip():
         out["message"] = slots_in["message"].strip()
     for key in ("date", "end_date"):
