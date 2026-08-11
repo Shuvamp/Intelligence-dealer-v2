@@ -55,9 +55,11 @@ KIND_TO_PURPOSE = {
     "Brand Awareness Campaign": "Brand Awareness",
 }
 
-# content_type is pre-filled "poster" by the caller and never asked about —
-# only kind/message/date are walked here (purpose is defaulted, not asked).
-REQUIRED_ASK_ORDER = ["kind", "message", "date"]
+# content_type is pre-filled "poster" by the caller and never asked about.
+# Ask order is conditional (see _ask_order) — vehicle is only asked when
+# kind == "Vehicle Promotion"; purpose is defaulted, never asked.
+_BASE_ASK_ORDER = ["kind", "date", "message"]
+_VEHICLE_ASK_ORDER = ["kind", "date", "vehicle", "message"]
 
 AFFIRMATIVE = re.compile(
     r"\b(yes|yeah|yep|sure|go ahead|okay|ok|confirm|approve|do it|correct|right|aamaam|aama|seri"
@@ -66,6 +68,13 @@ AFFIRMATIVE = re.compile(
 )
 NEGATIVE = re.compile(
     r"\b(no|nope|cancel|stop|don'?t|wait|hold on|not now|venaam|illa)\b",
+    re.I,
+)
+# Opt-out phrase for the poster-description question — lets the user skip
+# describing it and have the assistant write copy from kind/vehicle/date alone.
+AUTO_GENERATE = re.compile(
+    r"\b(you decide|your choice|surprise me|you choose|up to you|whatever you think|"
+    r"generate (it |one )?(on your own|yourself|automatically)|create it (on your own|yourself))\b",
     re.I,
 )
 
@@ -93,15 +102,26 @@ def is_negative(text: str) -> bool:
     return bool(NEGATIVE.search(text or ""))
 
 
+def is_auto_generate(text: str) -> bool:
+    return bool(AUTO_GENERATE.search(text or ""))
+
+
 class Slots(TypedDict, total=False):
     content_type: str
     kind: Optional[str]
     purpose: Optional[str]
+    vehicle: Optional[str]
     message: Optional[str]
+    message_auto: bool
     date: Optional[str]
     end_date: Optional[str]
+    time: Optional[str]
     channel: Optional[str]
     notes: Optional[str]
+    # Set client-side when the user picks an existing Media Library photo
+    # instead of describing the poster — the router fetches this and passes
+    # it to Gemini as a reference image (app/routers/marketing.py).
+    selected_media_url: Optional[str]
 
 
 @dataclass
@@ -177,7 +197,33 @@ def _parse_date_fallback(text: str, today: date) -> tuple[Optional[str], Optiona
     return (start.isoformat(), None) if start else (None, None)
 
 
-def _extract_fallback(utterance: str, today: str, known_slots: dict) -> dict:
+_TIME_RANGE_RE = re.compile(
+    r"\b\d{1,2}(:\d{2})?\s*(am|pm)\b(?:\s*(?:to|-|until|till)\s*\d{1,2}(:\d{2})?\s*(am|pm)\b)?",
+    re.I,
+)
+_TIME_WORDS = ["morning", "afternoon", "evening", "night", "noon", "midnight"]
+
+
+def _parse_time_fallback(text: str) -> Optional[str]:
+    m = _TIME_RANGE_RE.search(text or "")
+    if m:
+        return m.group(0).strip()
+    t = (text or "").lower()
+    for w in _TIME_WORDS:
+        if w in t:
+            return w
+    return None
+
+
+def _classify_vehicle(text: str) -> Optional[str]:
+    t = (text or "").lower()
+    for model in VEHICLE_MODELS:
+        if model.lower() in t:
+            return model
+    return None
+
+
+def _extract_fallback(utterance: str, today: str, known_slots: dict, pending_slot: Optional[str] = None) -> dict:
     """Rule-based extractor — no LLM key needed, never breaks the conversation (spec §8)."""
     out: dict = {}
 
@@ -185,19 +231,33 @@ def _extract_fallback(utterance: str, today: str, known_slots: dict) -> dict:
     if kind and not known_slots.get("kind"):
         out["kind"] = kind
 
+    vehicle = _classify_vehicle(utterance)
+    if vehicle and not known_slots.get("vehicle"):
+        out["vehicle"] = vehicle
+
     today_d = date.fromisoformat(today)
     d, end = _parse_date_fallback(utterance, today_d)
     if d and not known_slots.get("date"):
         out["date"] = d
     if end and not known_slots.get("end_date"):
         out["end_date"] = end
+    tm = _parse_time_fallback(utterance)
+    if tm and not known_slots.get("time"):
+        out["time"] = tm
 
-    # If nothing else matched this turn and message is still open, the raw
-    # utterance IS the message (spec §8's final fallback rule).
-    if not out and not known_slots.get("message"):
+    if pending_slot == "message" and is_auto_generate(utterance):
+        out["message_auto"] = True
+    elif (
+        pending_slot in ("message", "vehicle")
+        and pending_slot not in out
+        and not known_slots.get(pending_slot)
+    ):
+        # Nothing more specific matched — the raw utterance IS the answer to
+        # whichever free-text question is currently pending (spec §8's final
+        # fallback rule). Never applies to closed-set fields like kind/date.
         trimmed = (utterance or "").strip()
         if trimmed:
-            out["message"] = trimmed
+            out[pending_slot] = trimmed
 
     return out
 
@@ -212,15 +272,19 @@ def _build_extract_system() -> str:
         f"Valid purpose values (use exactly one, or omit): {', '.join(PURPOSE_LIST)}\n"
         "Valid content_type value: \"poster\" only (video is not available yet — never "
         "propose or set content_type to \"video\").\n"
-        f"Nissan models the dealership sells: {', '.join(VEHICLE_MODELS)} — mentioning one "
-        "is a cue for the `message` field; there is no separate vehicle field.\n\n"
+        f"Nissan models the dealership sells: {', '.join(VEHICLE_MODELS)} — set `vehicle` "
+        "to one of these ONLY if the user names a specific model.\n\n"
         "From the user's LATEST utterance — using conversation history and today's date to "
         "resolve relative dates like \"tomorrow\" or \"next weekend\" — extract any of these "
         "fields the user has now specified or changed: kind, purpose (ONLY if explicitly "
-        "stated), message, date (YYYY-MM-DD), end_date (YYYY-MM-DD), channel, notes.\n\n"
+        "stated), vehicle, message, message_auto (true ONLY if the user explicitly declines "
+        "to describe the poster and wants you to create it yourself, e.g. \"you decide\"), "
+        "date (YYYY-MM-DD), end_date (YYYY-MM-DD), time (a time of day or range, free text), "
+        "channel, notes.\n\n"
         "Return ONLY this JSON, no markdown, no explanation:\n"
-        '{"slots": {"kind": "...", "purpose": "...", "message": "...", "date": "...", '
-        '"end_date": "...", "channel": "...", "notes": "..."}}\n\n'
+        '{"slots": {"kind": "...", "purpose": "...", "vehicle": "...", "message": "...", '
+        '"message_auto": true, "date": "...", "end_date": "...", "time": "...", '
+        '"channel": "...", "notes": "..."}}\n\n'
         "Only include keys you actually found or are changing this turn — omit keys you "
         "didn't find (never set a key to null or an empty string)."
     )
@@ -247,6 +311,7 @@ _ISO_DATE_FULL_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 # would silently drop an otherwise-correct answer.
 _KIND_LOOKUP = {k.lower(): k for k in KIND_LIST}
 _PURPOSE_LOOKUP = {p.lower(): p for p in PURPOSE_LIST}
+_VEHICLE_LOOKUP = {m.lower(): m for m in VEHICLE_MODELS}
 
 
 def _validate_extracted(data: Optional[dict]) -> dict:
@@ -264,12 +329,22 @@ def _validate_extracted(data: Optional[dict]) -> dict:
     purpose_val = slots_in.get("purpose")
     if isinstance(purpose_val, str) and purpose_val.strip().lower() in _PURPOSE_LOOKUP:
         out["purpose"] = _PURPOSE_LOOKUP[purpose_val.strip().lower()]
+    # Only a named model is trusted from the LLM (it's told to omit otherwise);
+    # free-form vehicle answers ("our SUV range") are the fallback extractor's
+    # job, applied afterward in _extract_node.
+    vehicle_val = slots_in.get("vehicle")
+    if isinstance(vehicle_val, str) and vehicle_val.strip().lower() in _VEHICLE_LOOKUP:
+        out["vehicle"] = _VEHICLE_LOOKUP[vehicle_val.strip().lower()]
     if isinstance(slots_in.get("message"), str) and slots_in["message"].strip():
         out["message"] = slots_in["message"].strip()
+    if slots_in.get("message_auto") is True:
+        out["message_auto"] = True
     for key in ("date", "end_date"):
         v = slots_in.get(key)
         if isinstance(v, str) and _ISO_DATE_FULL_RE.match(v):
             out[key] = v
+    if isinstance(slots_in.get("time"), str) and slots_in["time"].strip():
+        out["time"] = slots_in["time"].strip()
     ch = slots_in.get("channel")
     if isinstance(ch, str) and ch.strip().lower() in CHANNEL_LIST:
         out["channel"] = ch.strip().lower()
@@ -291,13 +366,21 @@ def derive_vehicle(message: Optional[str], notes: Optional[str]) -> Optional[str
 _QUESTIONS = {
     "kind": "What's this for — a vehicle promotion, service offer, event, festival, "
             "seasonal push, or brand awareness?",
-    "message": "What's the caption or key message you'd like on it?",
-    "date": "When do you need this?",
+    "date": "When should this run — start date, end date, and any specific timing?",
+    "vehicle": "Which model is this for — " + ", ".join(VEHICLE_MODELS) + "?",
+    "message": "Describe what you'd like on the poster, or just say \"you decide\" and "
+               "I'll create it for you. You can also pick a photo from your Media Library.",
 }
 
 
-def _next_question(missing: list) -> str:
-    for slot in REQUIRED_ASK_ORDER:
+def _ask_order(slots: dict) -> list:
+    """Vehicle is only asked for Vehicle Promotion campaigns — every other kind
+    skips straight from date to the poster description."""
+    return _VEHICLE_ASK_ORDER if slots.get("kind") == "Vehicle Promotion" else _BASE_ASK_ORDER
+
+
+def _next_question(slots: dict, missing: list) -> str:
+    for slot in _ask_order(slots):
         if slot in missing:
             return _QUESTIONS[slot]
     return "Got it — shall I go ahead?"
@@ -305,13 +388,28 @@ def _next_question(missing: list) -> str:
 
 def _summary_and_confirm(slots: dict) -> str:
     kind = slots.get("kind") or "campaign"
-    message = slots.get("message") or ""
     when = slots.get("date") or ""
-    return f'Here\'s what I have: a {kind} poster — "{message}" — for {when}. Shall I go ahead?'
+    if slots.get("end_date"):
+        when = f"{when} to {slots['end_date']}"
+    if slots.get("time"):
+        when = f"{when} ({slots['time']})" if when else slots["time"]
+    vehicle_part = f" featuring the {slots['vehicle']}" if slots.get("vehicle") else ""
+    if slots.get("message_auto") or slots.get("selected_media_url"):
+        content_part = "and I'll put the message together for you"
+    else:
+        content_part = f'— "{slots.get("message") or ""}"'
+    return f"Here's what I have: a {kind} poster{vehicle_part} {content_part} for {when}. Shall I go ahead?"
 
 
 def _missing(slots: dict) -> list:
-    return [s for s in REQUIRED_ASK_ORDER if not slots.get(s)]
+    missing = []
+    for s in _ask_order(slots):
+        if s == "message":
+            if not (slots.get("message") or slots.get("message_auto") or slots.get("selected_media_url")):
+                missing.append(s)
+        elif not slots.get(s):
+            missing.append(s)
+    return missing
 
 
 # ── LangGraph: check (conditional edge: cancel / review / extract) → … ──────
@@ -362,6 +460,13 @@ def _review_decision_node(state: VoiceState) -> VoiceState:
 def _extract_node(state: VoiceState) -> VoiceState:
     utterance = state["utterance"]
     slots = dict(state["slots"])
+    # Which question the user is answering THIS turn — the first slot still
+    # missing as of the start of the turn, before this turn's extraction.
+    # Only meaningful while genuinely collecting: during "confirming" the
+    # utterance is a yes/no answer to the summary, not slot data, even if
+    # (defensively) a required slot was somehow left unfilled upstream.
+    pending = _missing(slots)
+    pending_slot = pending[0] if pending and state["prior_status"] == "collecting" else None
 
     extracted: dict = {}
     if utterance.strip():
@@ -373,7 +478,7 @@ def _extract_node(state: VoiceState) -> VoiceState:
         # overrides what the LLM already found, only fills remaining gaps.
         # This is also what fires the conversation forward when there's no
         # LLM key at all (extracted starts empty in that case).
-        for k, v in _extract_fallback(utterance, state["today"], {**slots, **extracted}).items():
+        for k, v in _extract_fallback(utterance, state["today"], {**slots, **extracted}, pending_slot).items():
             extracted.setdefault(k, v)
 
     # Merge — never let a previously-filled slot regress to empty (`extracted`
@@ -388,7 +493,7 @@ def _finalize_node(state: VoiceState) -> VoiceState:
 
     if missing:
         status = "collecting"
-        reply = _next_question(missing)
+        reply = _next_question(slots, missing)
     elif state["prior_status"] == "confirming" and is_affirmative(state["utterance"]):
         status = "ready"
         if not slots.get("purpose"):
@@ -462,9 +567,15 @@ _PURPOSE_CTA = {
 
 def generate_voice_copy(slots: dict, vehicle: Optional[str]) -> dict:
     if has_llm():
+        if slots.get("message"):
+            message_line = f' Key message: {slots["message"]}.'
+        else:
+            message_line = " No specific message given — write a compelling one yourself."
         prompt = (
-            f'Kind: {slots.get("kind")}. Purpose: {slots.get("purpose")}. '
-            f'Key message: {slots.get("message")}. Date: {slots.get("date")}.'
+            f'Kind: {slots.get("kind")}. Purpose: {slots.get("purpose")}.'
+            + message_line
+            + f' Date: {slots.get("date")}.'
+            + (f' Timing: {slots["time"]}.' if slots.get("time") else '')
             + (f' Vehicle: {vehicle}.' if vehicle else '')
             + (f' Notes: {slots["notes"]}.' if slots.get("notes") else '')
             + (f' Channel: {slots["channel"]}.' if slots.get("channel") else '')

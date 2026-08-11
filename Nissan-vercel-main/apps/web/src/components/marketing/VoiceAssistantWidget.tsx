@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Mic, Square, Send, RotateCcw, Loader2, CheckCircle2, AlertTriangle, X, MessageCircle, Volume2, VolumeX } from 'lucide-react'
+import { Mic, Square, Send, RotateCcw, Loader2, CheckCircle2, AlertTriangle, X, MessageCircle, Volume2, VolumeX, Image as ImageIcon } from 'lucide-react'
 import { Badge, Button } from '#/components/ui/kit'
 import { cn } from '#/lib/utils'
 import { getVoiceProvider } from './voiceInput'
@@ -11,15 +11,23 @@ import type {
   VoiceTurnMessage,
   VoiceTurnStatus,
 } from '#/lib/voiceAssistant'
+import { getMediaAssets } from '#/lib/marketing'
+import type { MediaAsset } from '#/lib/types'
 
 const OPENING_QUESTION =
   "What's this for — a vehicle promotion, service offer, event, festival, seasonal push, or brand awareness?"
 
-const REQUIRED_STEPS: Array<{ key: string; label: string }> = [
-  { key: 'kind', label: "What it's for" },
-  { key: 'message', label: 'Message' },
-  { key: 'date', label: 'Date' },
-]
+// Mirrors the backend's conditional ask order (app/agents/voice_assistant.py
+// _ask_order) — vehicle only appears for Vehicle Promotion campaigns.
+function requiredSteps(kind: string | null): Array<{ key: string; label: string }> {
+  const steps = [
+    { key: 'kind', label: "What it's for" },
+    { key: 'date', label: 'Date' },
+  ]
+  if (kind === 'Vehicle Promotion') steps.push({ key: 'vehicle', label: 'Model' })
+  steps.push({ key: 'message', label: 'Poster' })
+  return steps
+}
 
 const VOICE_ERROR_MESSAGES: Record<string, string> = {
   network: 'Speech recognition service is unreachable — try standalone Chrome or Edge.',
@@ -59,6 +67,7 @@ export function VoiceAssistantWidget() {
   const [error, setError] = useState<string | null>(null)
   const [voiceOutputEnabled, setVoiceOutputEnabled] = useState(true)
   const [speaking, setSpeaking] = useState(false)
+  const [mediaOptions, setMediaOptions] = useState<Array<MediaAsset>>([])
 
   const voiceSessionRef = useRef<VoiceSession | null>(null)
   const statusRef = useRef(status)
@@ -98,6 +107,32 @@ export function VoiceAssistantWidget() {
   useEffect(() => {
     transcriptRef.current?.scrollTo({ top: transcriptRef.current.scrollHeight })
   }, [history, interim, submitting, speaking])
+
+  // Offer a Media Library photo picker once the assistant reaches the poster
+  // question — an alternative to describing it or saying "you decide". Guard
+  // on kind+date already being filled (not just "message" being in `missing`)
+  // since that array starts as a placeholder before the first real turn.
+  const onMessageStep = status === 'collecting' && missing.includes('message') && !!slots.kind && !!slots.date
+  useEffect(() => {
+    if (!open || !onMessageStep) {
+      setMediaOptions([])
+      return
+    }
+    let cancelled = false
+    void getMediaAssets({
+      data: { asset_type: 'vehicle', vehicle: slots.vehicle ?? undefined, trashed: false },
+    })
+      .then((assets) => {
+        if (!cancelled) setMediaOptions(assets.slice(0, 8))
+      })
+      .catch(() => {
+        if (!cancelled) setMediaOptions([])
+      })
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, onMessageStep, slots.vehicle])
 
   // Speaks the assistant's reply aloud (unless muted). Listening is only
   // restarted from `onDone` — never in parallel with speech — so the mic
@@ -155,20 +190,25 @@ export function VoiceAssistantWidget() {
     setListening(false)
   }
 
-  const submitUtterance = async (utterance: string) => {
+  // `slotsOverride` lets a caller that just changed slots (e.g. picking a
+  // Media Library photo) submit the turn with those slots immediately —
+  // `setSlots` doesn't apply synchronously, so reading the `slots` state
+  // variable right after calling it would resend the stale, pre-update value.
+  const submitUtterance = async (utterance: string, slotsOverride?: VoiceSlots) => {
     const trimmed = utterance.trim()
     if (!trimmed || submitting) return
     setError(null)
     setSubmitting(true)
     const nextHistory = [...history, { role: 'user' as const, text: trimmed }]
     setHistory(nextHistory)
+    const effectiveSlots = slotsOverride ?? slots
     try {
       const res = await runVoiceTurn({
         data: {
           session_id: sessionIdRef.current,
           utterance: trimmed,
           history: nextHistory,
-          slots,
+          slots: effectiveSlots,
           today: new Date().toISOString().slice(0, 10),
           prior_status: statusRef.current,
           result,
@@ -213,6 +253,18 @@ export function VoiceAssistantWidget() {
     void submitUtterance(text)
   }
 
+  const handleMediaSelect = (asset: MediaAsset) => {
+    if (submitting) return
+    window.speechSynthesis?.cancel()
+    setSpeaking(false)
+    setVoiceMode(false)
+    stopListening()
+    const updatedSlots: VoiceSlots = { ...slots, selected_media_url: asset.file_url }
+    setSlots(updatedSlots)
+    setMediaOptions([])
+    void submitUtterance(`I'll use this photo from my Media Library: ${asset.name}.`, updatedSlots)
+  }
+
   const reset = () => {
     voiceSessionRef.current?.stop()
     window.speechSynthesis?.cancel()
@@ -252,7 +304,7 @@ export function VoiceAssistantWidget() {
               <div className="text-[13px] font-semibold text-foreground">Voice Marketing Assistant</div>
               {showSteps && (
                 <div className="mt-1 flex flex-wrap gap-1">
-                  {REQUIRED_STEPS.map((step) => (
+                  {requiredSteps(slots.kind).map((step) => (
                     <Badge key={step.key} tone={missing.includes(step.key) ? 'neutral' : 'emerald'}>
                       {missing.includes(step.key) ? null : <CheckCircle2 className="h-3 w-3" />}
                       {step.label}
@@ -390,6 +442,29 @@ export function VoiceAssistantWidget() {
               </div>
             )}
           </div>
+
+          {!isDone && mediaOptions.length > 0 && (
+            <div className="border-t border-border px-3 py-2">
+              <div className="mb-1.5 flex items-center gap-1 text-[11px] text-muted-foreground">
+                <ImageIcon className="h-3 w-3" />
+                Or pick a photo from Media Library
+              </div>
+              <div className="flex gap-2 overflow-x-auto">
+                {mediaOptions.map((asset) => (
+                  <button
+                    key={asset.id}
+                    type="button"
+                    onClick={() => handleMediaSelect(asset)}
+                    disabled={submitting}
+                    aria-label={`Use ${asset.name} from Media Library`}
+                    className="h-14 w-14 shrink-0 overflow-hidden rounded-lg border border-border transition hover:ring-2 hover:ring-[var(--brand)] disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <img src={asset.file_url} alt={asset.name} className="h-full w-full object-cover" />
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           {isDone ? (
             <div className="flex justify-center border-t border-border px-4 py-3">

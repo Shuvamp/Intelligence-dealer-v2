@@ -14,11 +14,15 @@ EMPTY_SLOTS = {
     "content_type": "poster",
     "kind": None,
     "purpose": None,
+    "vehicle": None,
     "message": None,
+    "message_auto": False,
     "date": None,
     "end_date": None,
+    "time": None,
     "channel": None,
     "notes": None,
+    "selected_media_url": None,
 }
 
 
@@ -41,16 +45,34 @@ def test_collecting_partial_fill_stays_collecting():
 
 
 def test_collecting_to_confirming_when_all_required_filled():
-    slots = {**EMPTY_SLOTS, "kind": "Vehicle Promotion", "message": "New Magnite launch"}
+    # Non-Vehicle-Promotion kind — no vehicle step in the way.
+    slots = {**EMPTY_SLOTS, "kind": "Event Campaign", "message": "New Magnite launch"}
     result = _turn("2026-08-20", slots, "collecting")
     assert result.status == "confirming"
     assert result.slots["date"] == "2026-08-20"
     assert result.missing_slots == []
 
 
-def test_confirming_to_ready_on_affirmative():
+def test_vehicle_promotion_requires_vehicle_before_confirming():
     slots = {
         **EMPTY_SLOTS, "kind": "Vehicle Promotion",
+        "message": "New Magnite launch", "date": "2026-08-20",
+    }
+    result = _turn("Magnite", slots, "collecting")
+    assert result.status == "confirming"
+    assert result.slots["vehicle"] == "Magnite"
+
+
+def test_non_vehicle_kind_never_asks_for_vehicle():
+    slots = {**EMPTY_SLOTS, "kind": "Festival Campaign", "message": "Diwali offer"}
+    result = _turn("2026-08-20", slots, "collecting")
+    assert "vehicle" not in result.missing_slots
+    assert result.status == "confirming"
+
+
+def test_confirming_to_ready_on_affirmative():
+    slots = {
+        **EMPTY_SLOTS, "kind": "Vehicle Promotion", "vehicle": "Magnite",
         "message": "New Magnite launch", "date": "2026-08-20",
     }
     result = _turn("yes go ahead", slots, "confirming")
@@ -60,11 +82,23 @@ def test_confirming_to_ready_on_affirmative():
 
 def test_confirming_stays_confirming_without_affirmative():
     slots = {
-        **EMPTY_SLOTS, "kind": "Vehicle Promotion",
+        **EMPTY_SLOTS, "kind": "Vehicle Promotion", "vehicle": "Magnite",
         "message": "New Magnite launch", "date": "2026-08-20",
     }
     result = _turn("what do you think", slots, "confirming")
     assert result.status == "confirming"
+
+
+def test_confirming_with_missing_slot_does_not_misfile_yes_as_slot_data():
+    # Defensive: even if a required slot were somehow left unfilled while
+    # already "confirming" (shouldn't happen via normal turns), an affirmative
+    # reply must never get misread as raw answer text for that slot.
+    slots = {
+        **EMPTY_SLOTS, "kind": "Vehicle Promotion",
+        "message": "New Magnite launch", "date": "2026-08-20",
+    }
+    result = _turn("yes go ahead", slots, "confirming")
+    assert result.slots["vehicle"] != "yes go ahead"
 
 
 # ── post-generation review → publish/reject ──────────────────────────────────
@@ -116,6 +150,8 @@ def test_filled_slot_never_regresses():
 @pytest.mark.parametrize("kind,expected_purpose", list(va.KIND_TO_PURPOSE.items()))
 def test_purpose_defaults_from_kind(kind, expected_purpose):
     slots = {**EMPTY_SLOTS, "kind": kind, "message": "msg", "date": "2026-08-20"}
+    if kind == "Vehicle Promotion":
+        slots["vehicle"] = "Magnite"
     result = _turn("yes", slots, "confirming")
     assert result.status == "ready"
     assert result.slots["purpose"] == expected_purpose
@@ -208,3 +244,89 @@ def test_generate_voice_copy_fallback_shape():
     copy = va.generate_voice_copy(slots, "Magnite")
     assert copy["cta"] == "Claim This Offer"
     assert "headline" in copy and "caption" in copy and "hashtags" in copy
+
+
+# ── regression: LLM's own casing must still match the closed sets ───────────
+# (production bug — a lowercase "vehicle promotion" answer from Groq was
+# silently dropped by an exact-match check, so the kind question re-asked
+# forever even though the user answered correctly.)
+
+def test_validate_extracted_normalizes_kind_casing():
+    out = va._validate_extracted({"slots": {"kind": "vehicle promotion"}})
+    assert out["kind"] == "Vehicle Promotion"
+
+
+def test_validate_extracted_normalizes_purpose_casing():
+    out = va._validate_extracted({"slots": {"purpose": "sales promotion"}})
+    assert out["purpose"] == "Sales Promotion"
+
+
+def test_validate_extracted_rejects_unknown_kind():
+    assert va._validate_extracted({"slots": {"kind": "not a real kind"}}) == {}
+
+
+def test_llm_lowercase_kind_answer_still_progresses(monkeypatch):
+    """End-to-end repro of the production bug: LLM returns the closed-set
+    value in the user's own casing — the turn must still advance past 'kind'."""
+    monkeypatch.setattr(va, "has_llm", lambda: True)
+    monkeypatch.setattr(va, "_extract_llm", lambda *a, **k: {"slots": {"kind": "vehicle promotion"}})
+    result = _turn("vehicle promotion", EMPTY_SLOTS, "collecting")
+    assert result.slots["kind"] == "Vehicle Promotion"
+    assert "kind" not in result.missing_slots
+
+
+# ── conditional vehicle step ──────────────────────────────────────────────────
+
+def test_vehicle_question_only_for_vehicle_promotion():
+    slots = {**EMPTY_SLOTS, "kind": "Vehicle Promotion", "date": "2026-08-20"}
+    result = _turn("", slots, "collecting")
+    assert "vehicle" in result.missing_slots
+    assert "which model" in result.reply_text.lower()
+
+
+def test_vehicle_free_text_answer_accepted_when_no_model_named():
+    slots = {**EMPTY_SLOTS, "kind": "Vehicle Promotion", "date": "2026-08-20"}
+    result = _turn("our whole SUV lineup", slots, "collecting")
+    assert result.slots["vehicle"] == "our whole SUV lineup"
+
+
+# ── "you decide" — skip describing the poster ────────────────────────────────
+
+def test_auto_generate_skip_satisfies_message():
+    slots = {**EMPTY_SLOTS, "kind": "Event Campaign", "date": "2026-08-20"}
+    result = _turn("you decide", slots, "collecting")
+    assert result.slots["message_auto"] is True
+    assert "message" not in result.missing_slots
+    assert result.status == "confirming"
+
+
+def test_auto_generate_does_not_also_set_literal_message():
+    slots = {**EMPTY_SLOTS, "kind": "Event Campaign", "date": "2026-08-20"}
+    result = _turn("you decide", slots, "collecting")
+    assert not result.slots.get("message")
+
+
+# ── picking an existing Media Library photo satisfies the poster step ───────
+
+def test_selected_media_url_satisfies_message():
+    slots = {
+        **EMPTY_SLOTS, "kind": "Event Campaign", "date": "2026-08-20",
+        "selected_media_url": "https://example.com/media/car.jpg",
+    }
+    assert "message" not in va._missing(slots)
+
+
+# ── time-of-day fallback parsing ──────────────────────────────────────────────
+
+@pytest.mark.parametrize("utterance,expected", [
+    ("6 pm to 9 pm", "6 pm to 9 pm"),
+    ("evening", "evening"),
+    ("in the morning", "morning"),
+])
+def test_time_fallback_parsing(utterance, expected):
+    assert va._parse_time_fallback(utterance) == expected
+
+
+def test_time_is_not_required_to_progress():
+    slots = {**EMPTY_SLOTS, "kind": "Event Campaign", "date": "2026-08-20", "message": "msg"}
+    assert va._missing(slots) == []

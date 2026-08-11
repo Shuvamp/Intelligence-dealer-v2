@@ -10,11 +10,17 @@ export interface VoiceSlots {
   content_type: 'poster'
   kind: string | null
   purpose: string | null
+  vehicle: string | null
   message: string | null
+  message_auto: boolean
   date: string | null
   end_date: string | null
+  time: string | null
   channel: string | null
   notes: string | null
+  // Set when the user picks an existing Media Library photo instead of
+  // describing the poster — used server-side as a Gemini reference image.
+  selected_media_url: string | null
 }
 
 export interface VoicePublishResult {
@@ -72,11 +78,15 @@ export const EMPTY_VOICE_SLOTS: VoiceSlots = {
   content_type: 'poster',
   kind: null,
   purpose: null,
+  vehicle: null,
   message: null,
+  message_auto: false,
   date: null,
   end_date: null,
+  time: null,
   channel: null,
   notes: null,
+  selected_media_url: null,
 }
 
 // Runs the Python LangGraph AI Voice Marketing Assistant (apps/api) for one

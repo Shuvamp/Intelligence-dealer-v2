@@ -622,11 +622,17 @@ class VoiceSlots(BaseModel):
     content_type: str = "poster"
     kind: Optional[str] = None
     purpose: Optional[str] = None
+    vehicle: Optional[str] = None
     message: Optional[str] = None
+    message_auto: bool = False
     date: Optional[str] = None
     end_date: Optional[str] = None
+    time: Optional[str] = None
     channel: Optional[str] = None
     notes: Optional[str] = None
+    # Set client-side when the user picks an existing Media Library photo
+    # instead of describing the poster — used as a Gemini reference image.
+    selected_media_url: Optional[str] = None
 
 class VoiceGenerationResult(BaseModel):
     headline: str
@@ -662,19 +668,38 @@ class VoiceTurnResponse(BaseModel):
     result: Optional[VoiceGenerationResult] = None
 
 
+def _fetch_selected_media(url: Optional[str]) -> list[tuple[str, str]]:
+    """Fetch a user-picked Media Library photo (public Storage URL) and base64-encode
+    it as a Gemini reference image, same shape as Content Studio's images_b64 path."""
+    if not url:
+        return []
+    try:
+        resp = httpx.get(url, timeout=20)
+        if resp.status_code == 200:
+            mime = resp.headers.get("content-type", "image/jpeg").split(";")[0]
+            return [(base64.b64encode(resp.content).decode(), mime)]
+        logger.warning("[voice] selected media fetch failed: %s %s", resp.status_code, url)
+    except Exception:
+        logger.exception("[voice] selected media fetch failed")
+    return []
+
+
 def _generate_voice_content(slots: dict, auth: AuthContext) -> VoiceGenerationResult:
-    vehicle = derive_vehicle(slots.get("message"), slots.get("notes"))
+    vehicle = slots.get("vehicle") or derive_vehicle(slots.get("message"), slots.get("notes"))
     copy = generate_voice_copy(slots, vehicle)
 
     poster_url: Optional[str] = None
     poster_prompt: Optional[str] = None
     try:
+        images = _fetch_selected_media(slots.get("selected_media_url"))
         poster_prompt = build_poster_prompt(
             kind="voice", theme=slots.get("kind") or "", headline=copy.get("headline") or "",
             vehicle=vehicle, offer=slots.get("notes"), channel=slots.get("channel") or "instagram",
+            car_image_count=len(images),
+            instructions=None if slots.get("message_auto") else slots.get("message"),
             mode="create",
         )
-        result = gemini_image(poster_prompt, [])
+        result = gemini_image(poster_prompt, images)
         if result:
             b64, mime = result
             ext = "png" if "png" in mime else "jpg"

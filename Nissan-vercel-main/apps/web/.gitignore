@@ -15,3 +15,5 @@ todos.json
 .env.local
 *.duckdb
 *.wal
+.vercel
+.env*
