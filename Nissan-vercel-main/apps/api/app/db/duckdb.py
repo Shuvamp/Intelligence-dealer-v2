@@ -395,8 +395,73 @@ async def set_publish_status(
         await _patch("/rest/v1/opportunities", params, body)
 
 
+# campaign_posts.status (post_status enum, 0010_marketing.sql) uses a
+# different vocabulary than campaign_days/opportunities.publish_status —
+# normalize to the same one the Publishing queue already understands.
+# "approved" only occurs here as a post-attempt outcome (marketing.py's
+# _publish_voice_content sets it when a publish had zero successes), so it
+# maps to "failed", not "queued".
+_POST_STATUS_MAP = {
+    "pending_approval": "queued",
+    "scheduled": "queued",
+    "approved": "failed",
+    "published": "published",
+    "rejected": "rejected",
+}
+
+
+async def list_campaign_posts_for_publishing(tenant_id: str) -> list[dict[str, Any]]:
+    """Posts authored directly into campaign_posts (currently: the AI voice
+    marketing assistant) — a separate content pipeline from campaign_days/
+    opportunities, each row its own one-item group. Drafts are excluded:
+    a draft is still mid-conversation, nothing to act on yet."""
+    params = [
+        ("tenant_id", f"eq.{tenant_id}"), ("status", "neq.draft"),
+        ("select", "group_id:id,title,headline,subheadline,caption,hashtags,cta,"
+                   "vehicle,poster_url,scheduled_at,published_at,status,created_at"),
+        ("order", "created_at.desc"),
+    ]
+    rows = await _get("/rest/v1/campaign_posts", params)
+    for r in rows:
+        r["kind"] = "post"
+        r["theme"] = r.get("title")
+        r["date"] = (r.get("created_at") or "")[:10]
+        r["publish_status"] = _POST_STATUS_MAP.get(r.pop("status", None), "queued")
+        r["video_url"] = None
+        r["channel_status"] = None
+        r["day_num"] = None
+    return rows
+
+
+async def reject_post(post_id: str, tenant_id: str) -> None:
+    params = [("id", f"eq.{post_id}"), ("tenant_id", f"eq.{tenant_id}")]
+    await _patch("/rest/v1/campaign_posts", params, {"status": "rejected"})
+
+
+async def publish_post(
+    post_id: str, tenant_id: str, now_iso: str, channel_status: str | None = None,
+) -> None:
+    """Manual publish from the queue. campaign_posts has no channel_status
+    column yet, so that argument is accepted for interface parity with
+    publish_campaign/publish_event but not persisted — the immediate outcome
+    is still shown in the publish-results dialog, just not remembered across
+    a reload the way campaign/event per-channel chips are."""
+    params = [
+        ("id", f"eq.{post_id}"), ("tenant_id", f"eq.{tenant_id}"),
+        ("status", "in.(pending_approval,approved,scheduled)"),
+    ]
+    await _patch("/rest/v1/campaign_posts", params, {"status": "published", "published_at": now_iso})
+
+
+async def fail_post(post_id: str, tenant_id: str) -> None:
+    """See fail_campaign/fail_event — same idea: manual publish attempted,
+    zero channels succeeded."""
+    params = [("id", f"eq.{post_id}"), ("tenant_id", f"eq.{tenant_id}")]
+    await _patch("/rest/v1/campaign_posts", params, {"status": "approved"})
+
+
 async def list_publishing(tenant_id: str) -> list[dict[str, Any]]:
-    """Unified queue/published/rejected list — campaign days + events."""
+    """Unified queue/published/rejected list — campaign days + events + posts."""
     day_params = [
         ("tenant_id", f"eq.{tenant_id}"), ("publish_status", "neq.draft"),
         ("select", "group_id:campaign_id,day_num,date:day_date,theme,vehicle,headline,"
@@ -420,7 +485,9 @@ async def list_publishing(tenant_id: str) -> list[dict[str, Any]]:
     opps = await _get("/rest/v1/opportunities", opp_params)
     for o in opps:
         o["kind"] = "event"
-    return days + opps
+
+    posts = await list_campaign_posts_for_publishing(tenant_id)
+    return days + opps + posts
 
 
 # ── Analytics ─────────────────────────────────────────────────────────────────

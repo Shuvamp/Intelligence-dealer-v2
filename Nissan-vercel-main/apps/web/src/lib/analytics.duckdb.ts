@@ -96,7 +96,7 @@ export interface DuckContentFields {
 }
 
 export interface DuckPublishingRow extends DuckContentFields {
-  kind: 'campaign' | 'event'
+  kind: 'campaign' | 'event' | 'post'
   group_id: string
   title: string | null
   day_num?: number
@@ -235,6 +235,21 @@ export async function publishEventDb(
 // See failCampaignDb above — same idea, event/opportunity side.
 export async function failEventDb(id: string, tenantId: string): Promise<void> {
   await apiPost('/db/publishing/fail-event', { id, tenant_id: tenantId })
+}
+// campaign_posts side (the AI voice marketing assistant's own content
+// pipeline) — see failCampaignDb above for the success/failure split.
+export async function rejectPostDb(id: string, tenantId: string): Promise<void> {
+  await apiPost('/db/publishing/reject-post', { id, tenant_id: tenantId })
+}
+export async function publishPostDb(
+  id: string, tenantId: string, channelStatus?: string,
+): Promise<void> {
+  await apiPost('/db/publishing/publish-post', {
+    id, tenant_id: tenantId, channel_status: channelStatus ?? null,
+  })
+}
+export async function failPostDb(id: string, tenantId: string): Promise<void> {
+  await apiPost('/db/publishing/fail-post', { id, tenant_id: tenantId })
 }
 export async function listPublishingDb(tenantId: string): Promise<DuckPublishingRow[]> {
   return apiGet<DuckPublishingRow[]>('/db/publishing', { tenant_id: tenantId })

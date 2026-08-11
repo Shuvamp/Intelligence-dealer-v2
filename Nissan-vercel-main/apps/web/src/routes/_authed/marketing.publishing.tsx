@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useState } from 'react'
 import { createFileRoute, useRouter, Link } from '@tanstack/react-router'
 import {
-  getPublishing, rejectCampaign, rejectEvent, getChannelStatus, publishGroupToConnected,
+  getPublishing, rejectCampaign, rejectEvent, rejectPost, getChannelStatus, publishGroupToConnected,
   getCampaigns,
 } from '#/lib/marketing'
 import type { PublishingItem, ChannelConnection } from '#/lib/types'
 import {
   Send, Clock, CheckCircle2, RefreshCw, CalendarDays, XCircle, Star, Car, Inbox, Loader2,
-  Link2, AlertCircle, MinusCircle,
+  Link2, AlertCircle, MinusCircle, Mic,
 } from 'lucide-react'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '#/components/ui/dialog'
 import { cn } from '#/lib/utils'
@@ -62,7 +62,7 @@ interface PublishOutcome {
 
 // A queue/published group — one campaign (all its days) or one event.
 interface PubGroup {
-  kind: 'campaign' | 'event'
+  kind: 'campaign' | 'event' | 'post'
   group_id: string
   title: string
   items: PublishingItem[]      // sorted by scheduled_at
@@ -183,7 +183,8 @@ function Publishing() {
     try {
       if (action === 'reject') {
         if (g.kind === 'campaign') await rejectCampaign({ data: { campaign_id: g.group_id } })
-        else await rejectEvent({ data: { id: g.group_id } })
+        else if (g.kind === 'event') await rejectEvent({ data: { id: g.group_id } })
+        else await rejectPost({ data: { id: g.group_id } })
         await router.invalidate()
       } else {
         // Publish only to the group's linked + connected + selected channels;
@@ -226,13 +227,15 @@ function Publishing() {
           <div className="flex items-center gap-2 min-w-0">
             {g.kind === 'campaign'
               ? <Car className="h-4 w-4 text-[#C3002F] shrink-0" />
-              : <Star className="h-4 w-4 text-[#7C3AED] shrink-0" />}
+              : g.kind === 'event'
+                ? <Star className="h-4 w-4 text-[#7C3AED] shrink-0" />
+                : <Mic className="h-4 w-4 text-emerald-600 shrink-0" />}
             <span className="text-[13px] font-bold text-foreground truncate">{g.title}</span>
             <span className={cn(
               'shrink-0 text-[9px] font-bold px-2 py-0.5 rounded-full uppercase',
-              g.kind === 'campaign' ? 'bg-[#FFF0F3] text-[#C3002F]' : 'bg-violet-100 text-violet-700',
+              g.kind === 'campaign' ? 'bg-[#FFF0F3] text-[#C3002F]' : g.kind === 'event' ? 'bg-violet-100 text-violet-700' : 'bg-emerald-100 text-emerald-700',
             )}>
-              {g.kind === 'campaign' ? `Campaign · ${g.items.length} posts` : 'Monthly Event'}
+              {g.kind === 'campaign' ? `Campaign · ${g.items.length} posts` : g.kind === 'event' ? 'Monthly Event' : 'Voice Assistant'}
             </span>
             {/* Scheduled / Due Now status chip */}
             {showActions && (
@@ -307,7 +310,7 @@ function Publishing() {
             return (
               <div key={`${it.group_id}_${it.date}_${i}`} className="flex items-start gap-3 px-4 py-2.5">
                 <span className="shrink-0 mt-0.5 text-[9px] font-bold px-1.5 py-0.5 rounded-[4px] bg-muted text-muted-foreground">
-                  {g.kind === 'campaign' ? `D${it.day_num ?? i + 1}` : '★'}
+                  {g.kind === 'campaign' ? `D${it.day_num ?? i + 1}` : g.kind === 'event' ? '★' : '🎙'}
                 </span>
                 <div className="min-w-0 flex-1">
                   <p className="text-[12px] font-semibold text-foreground truncate">
@@ -450,7 +453,8 @@ function Publishing() {
             <Inbox className="h-8 w-8 text-muted-foreground/40 mx-auto mb-2" />
             <p className="text-[13px] font-semibold text-muted-foreground">Queue is empty</p>
             <p className="text-[11px] text-muted-foreground/80 mt-0.5">
-              Approve a campaign or monthly event in Content Studio to schedule it here.
+              Approve a campaign or monthly event in Content Studio, or create a poster with the
+              Voice Marketing Assistant, to see it here.
             </p>
           </div>
         ) : (

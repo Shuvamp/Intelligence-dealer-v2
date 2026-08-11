@@ -371,7 +371,7 @@ export interface GeneratedContent {
 
 // A row in the Publishing queue/log — a campaign day or a calendar event.
 export interface PublishingItem {
-  kind: 'campaign' | 'event'
+  kind: 'campaign' | 'event' | 'post'
   group_id: string            // campaign_id (campaign) or opportunity id (event)
   title: string               // campaign name or event name
   day_num?: number

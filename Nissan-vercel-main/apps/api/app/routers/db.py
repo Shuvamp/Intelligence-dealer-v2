@@ -225,6 +225,26 @@ async def pub_fail_event(payload: EventActionRequest, auth: AuthContext = Depend
     return {"ok": True}
 
 
+@router.post("/publishing/reject-post")
+async def pub_reject_post(payload: EventActionRequest, auth: AuthContext = Depends(get_current_user)) -> dict:
+    """campaign_posts equivalent of pub_reject_campaign/pub_reject_event — see
+    those for why the two DB tables are read as one unified queue."""
+    await _ok_or_500(db.reject_post, payload.id, auth.tenant_id)
+    return {"ok": True}
+
+
+@router.post("/publishing/publish-post")
+async def pub_publish_post(payload: EventActionRequest, auth: AuthContext = Depends(get_current_user)) -> dict:
+    await _ok_or_500(db.publish_post, payload.id, auth.tenant_id, _now_iso(), payload.channel_status)
+    return {"ok": True}
+
+
+@router.post("/publishing/fail-post")
+async def pub_fail_post(payload: EventActionRequest, auth: AuthContext = Depends(get_current_user)) -> dict:
+    await _ok_or_500(db.fail_post, payload.id, auth.tenant_id)
+    return {"ok": True}
+
+
 @router.get("/publishing")
 async def pub_list(auth: AuthContext = Depends(get_current_user)) -> list[dict]:
     # Auto-publish is owned by the background scheduler (app.services.auto_publisher),

@@ -1459,7 +1459,7 @@ export async function publishYouTubeVideo(
  * One platform failing never blocks the others or the status flip.
  */
 export const publishGroupToConnected = createServerFn({ method: 'POST' })
-  .validator((d: { kind: 'campaign' | 'event'; group_id: string; platforms: Array<string> }) => d)
+  .validator((d: { kind: 'campaign' | 'event' | 'post'; group_id: string; platforms: Array<string> }) => d)
   .handler(async ({ data }): Promise<{
     perChannel: Record<string, { success: number; skipped: number; error: number; message: string | null }>
     postCount: number
@@ -1467,7 +1467,10 @@ export const publishGroupToConnected = createServerFn({ method: 'POST' })
     const supabase = getSupabaseServerClient()
     const { tenantId } = await authCtx(supabase)
 
-    const { listPublishingDb, publishCampaignDb, publishEventDb, failCampaignDb, failEventDb } = await import('./analytics.duckdb')
+    const {
+      listPublishingDb, publishCampaignDb, publishEventDb, failCampaignDb, failEventDb,
+      publishPostDb, failPostDb,
+    } = await import('./analytics.duckdb')
     const all = await listPublishingDb(tenantId)
     const posts = all.filter((r) => r.kind === data.kind && r.group_id === data.group_id)
 
@@ -1553,9 +1556,12 @@ export const publishGroupToConnected = createServerFn({ method: 'POST' })
     if (data.kind === 'campaign') {
       if (succeeded) await publishCampaignDb(data.group_id, tenantId, encoded)
       else await failCampaignDb(data.group_id, tenantId)
-    } else {
+    } else if (data.kind === 'event') {
       if (succeeded) await publishEventDb(data.group_id, tenantId, encoded)
       else await failEventDb(data.group_id, tenantId)
+    } else {
+      if (succeeded) await publishPostDb(data.group_id, tenantId, encoded)
+      else await failPostDb(data.group_id, tenantId)
     }
 
     return { perChannel, postCount: posts.length }
@@ -2296,6 +2302,17 @@ export const rejectEvent = createServerFn({ method: 'POST' })
     return { ok: true }
   })
 
+// campaign_posts side (AI voice marketing assistant drafts) — see rejectEvent above.
+export const rejectPost = createServerFn({ method: 'POST' })
+  .validator((d: { id: string }) => d)
+  .handler(async ({ data }): Promise<{ ok: true }> => {
+    const supabase = getSupabaseServerClient()
+    const { tenantId } = await authCtx(supabase)
+    const { rejectPostDb } = await import('./analytics.duckdb')
+    await rejectPostDb(data.id, tenantId)
+    return { ok: true }
+  })
+
 export const getPublishing = createServerFn({ method: 'GET' }).handler(
   async (): Promise<Array<PublishingItem>> => {
     try {
@@ -2307,7 +2324,7 @@ export const getPublishing = createServerFn({ method: 'GET' }).handler(
       return rows.map((r) => ({
         kind: r.kind,
         group_id: r.group_id,
-        title: r.title ?? (r.kind === 'event' ? 'Event' : 'Campaign'),
+        title: r.title ?? (r.kind === 'event' ? 'Event' : r.kind === 'post' ? 'Voice Assistant Post' : 'Campaign'),
         day_num: r.day_num,
         date: typeof r.date === 'string' ? r.date.substring(0, 10) : String(r.date).substring(0, 10),
         theme: r.theme ?? undefined,
