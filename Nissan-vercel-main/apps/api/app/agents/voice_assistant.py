@@ -382,7 +382,8 @@ _QUESTIONS = {
     "date": "When should this run — start date, end date, and any specific timing?",
     "vehicle": "Which model is this for — " + ", ".join(VEHICLE_MODELS) + "?",
     "message": "Describe what you'd like on the poster, or just say \"you decide\" and "
-               "I'll create it for you. You can also pick a photo from your Media Library.",
+               "I'll create it for you. If you'd like, you can also pick a reference photo "
+               "from your Media Library below first.",
 }
 
 
@@ -407,18 +408,22 @@ def _summary_and_confirm(slots: dict) -> str:
     if slots.get("time"):
         when = f"{when} ({slots['time']})" if when else slots["time"]
     vehicle_part = f" featuring the {slots['vehicle']}" if slots.get("vehicle") else ""
-    if slots.get("message_auto") or slots.get("selected_media_url"):
+    photo_part = " using your selected photo" if slots.get("selected_media_url") else ""
+    if slots.get("message_auto"):
         content_part = "and I'll put the message together for you"
     else:
         content_part = f'— "{slots.get("message") or ""}"'
-    return f"Here's what I have: a {kind} poster{vehicle_part} {content_part} for {when}. Shall I go ahead?"
+    return f"Here's what I have: a {kind} poster{vehicle_part}{photo_part} {content_part} for {when}. Shall I go ahead?"
 
 
 def _missing(slots: dict) -> list:
+    # Picking a Media Library photo (selected_media_url) supplies the visual
+    # reference only — it never substitutes for actually answering the
+    # description question (a literal message or explicit "you decide").
     missing = []
     for s in _ask_order(slots):
         if s == "message":
-            if not (slots.get("message") or slots.get("message_auto") or slots.get("selected_media_url")):
+            if not (slots.get("message") or slots.get("message_auto")):
                 missing.append(s)
         elif not slots.get(s):
             missing.append(s)

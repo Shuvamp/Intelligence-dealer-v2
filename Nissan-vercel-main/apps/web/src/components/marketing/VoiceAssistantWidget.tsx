@@ -271,16 +271,23 @@ export function VoiceAssistantWidget() {
     void submitUtterance(text)
   }
 
+  // Picking a photo only attaches it as a reference image — it does NOT
+  // answer the description question or submit a turn. The user still needs
+  // to describe the poster or say "you decide"; the thumbnail strip stays
+  // up so they can change their pick right up until they do.
   const handleMediaSelect = (asset: MediaAsset) => {
     if (submitting) return
-    window.speechSynthesis?.cancel()
-    setSpeaking(false)
-    setVoiceMode(false)
-    stopListening()
-    const updatedSlots: VoiceSlots = { ...slots, selected_media_url: asset.file_url }
-    setSlots(updatedSlots)
-    setMediaOptions([])
-    void submitUtterance(`I'll use this photo from my Media Library: ${asset.name}.`, updatedSlots)
+    const alreadySelected = slots.selected_media_url === asset.file_url
+    setSlots((prev) => ({ ...prev, selected_media_url: alreadySelected ? null : asset.file_url }))
+    setHistory((h) => [
+      ...h,
+      {
+        role: 'user',
+        text: alreadySelected
+          ? `Actually, don't use ${asset.name}.`
+          : `I'll use this photo from my Media Library: ${asset.name}.`,
+      },
+    ])
   }
 
   const reset = () => {
@@ -465,21 +472,35 @@ export function VoiceAssistantWidget() {
             <div className="border-t border-border px-3 py-2">
               <div className="mb-1.5 flex items-center gap-1 text-[11px] text-muted-foreground">
                 <ImageIcon className="h-3 w-3" />
-                Or pick a photo from Media Library
+                {slots.selected_media_url
+                  ? 'Reference photo selected — now describe the poster or say "you decide"'
+                  : 'Optional: pick a reference photo from Media Library'}
               </div>
               <div className="flex gap-2 overflow-x-auto">
-                {mediaOptions.map((asset) => (
-                  <button
-                    key={asset.id}
-                    type="button"
-                    onClick={() => handleMediaSelect(asset)}
-                    disabled={submitting}
-                    aria-label={`Use ${asset.name} from Media Library`}
-                    className="h-14 w-14 shrink-0 overflow-hidden rounded-lg border border-border transition hover:ring-2 hover:ring-[var(--brand)] disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    <img src={asset.file_url} alt={asset.name} className="h-full w-full object-cover" />
-                  </button>
-                ))}
+                {mediaOptions.map((asset) => {
+                  const selected = slots.selected_media_url === asset.file_url
+                  return (
+                    <button
+                      key={asset.id}
+                      type="button"
+                      onClick={() => handleMediaSelect(asset)}
+                      disabled={submitting}
+                      aria-label={selected ? `Deselect ${asset.name}` : `Use ${asset.name} as a reference photo`}
+                      aria-pressed={selected}
+                      className={cn(
+                        'relative h-14 w-14 shrink-0 overflow-hidden rounded-lg border-2 transition disabled:cursor-not-allowed disabled:opacity-50',
+                        selected ? 'border-[var(--brand)] ring-2 ring-[var(--brand)]' : 'border-border hover:ring-2 hover:ring-[var(--brand)]',
+                      )}
+                    >
+                      <img src={asset.file_url} alt={asset.name} className="h-full w-full object-cover" />
+                      {selected && (
+                        <span className="absolute right-0.5 top-0.5 grid h-4 w-4 place-items-center rounded-full bg-[var(--brand)] text-white">
+                          <CheckCircle2 className="h-3 w-3" />
+                        </span>
+                      )}
+                    </button>
+                  )
+                })}
               </div>
             </div>
           )}

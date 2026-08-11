@@ -323,12 +323,22 @@ def test_auto_generate_does_not_also_set_literal_message():
     assert not result.slots.get("message")
 
 
-# ── picking an existing Media Library photo satisfies the poster step ───────
+# ── picking an existing Media Library photo is a reference image only —────
+# it does NOT answer the description question by itself (a real message or
+# an explicit "you decide" still has to follow).
 
-def test_selected_media_url_satisfies_message():
+def test_selected_media_url_alone_does_not_satisfy_message():
     slots = {
         **EMPTY_SLOTS, "kind": "Event Campaign", "date": "2026-08-20",
         "selected_media_url": "https://example.com/media/car.jpg",
+    }
+    assert "message" in va._missing(slots)
+
+
+def test_selected_media_url_plus_message_auto_satisfies_message():
+    slots = {
+        **EMPTY_SLOTS, "kind": "Event Campaign", "date": "2026-08-20",
+        "selected_media_url": "https://example.com/media/car.jpg", "message_auto": True,
     }
     assert "message" not in va._missing(slots)
 
