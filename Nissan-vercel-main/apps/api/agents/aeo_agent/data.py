@@ -7,7 +7,6 @@ Owns full CRUD on aeo_analyses.
 """
 from __future__ import annotations
 
-import json
 import os
 
 import httpx
@@ -38,10 +37,12 @@ class AeoAgentData:
         return rows[0] if rows else None
 
     async def insert_analysis(self, row: dict) -> dict | None:
+        # analysis_data/errors are jsonb on Supabase — pass raw dict/list, not
+        # json.dumps (see website_extraction/data.py's insert_extraction for why).
         payload = {
             **row,
-            "analysis_data": json.dumps(row.get("analysis_data")) if row.get("analysis_data") is not None else None,
-            "errors": json.dumps(row.get("errors") or []),
+            "analysis_data": row.get("analysis_data"),
+            "errors": row.get("errors") or [],
         }
         async with httpx.AsyncClient(base_url=SUPABASE_URL, timeout=15) as c:
             r = await c.post("/rest/v1/aeo_analyses", json=payload, headers=_headers())
@@ -51,10 +52,8 @@ class AeoAgentData:
 
     async def update_analysis(self, analysis_id: str, patch: dict) -> None:
         payload = dict(patch)
-        if "analysis_data" in payload and payload["analysis_data"] is not None:
-            payload["analysis_data"] = json.dumps(payload["analysis_data"])
         if "errors" in payload:
-            payload["errors"] = json.dumps(payload["errors"] or [])
+            payload["errors"] = payload["errors"] or []
         async with httpx.AsyncClient(base_url=SUPABASE_URL, timeout=15) as c:
             r = await c.patch(
                 "/rest/v1/aeo_analyses",

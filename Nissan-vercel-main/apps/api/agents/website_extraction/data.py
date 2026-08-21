@@ -6,7 +6,6 @@ agents/context_planner/data.py's pattern.
 """
 from __future__ import annotations
 
-import json
 import os
 
 import httpx
@@ -37,10 +36,15 @@ class WebsiteExtractionData:
         return rows[0] if rows else None
 
     async def insert_extraction(self, row: dict) -> dict | None:
+        # Pass extraction_data/errors as raw dict/list, not json.dumps: both
+        # columns are jsonb on Supabase — httpx's json= already serializes the
+        # whole payload once, so a pre-stringified value would double-encode
+        # and get stored as a jsonb *string* scalar instead of an object/array,
+        # breaking every subsequent read with a Pydantic dict/list validation error.
         payload = {
             **row,
-            "extraction_data": json.dumps(row.get("extraction_data")) if row.get("extraction_data") is not None else None,
-            "errors": json.dumps(row.get("errors") or []),
+            "extraction_data": row.get("extraction_data"),
+            "errors": row.get("errors") or [],
         }
         async with httpx.AsyncClient(base_url=SUPABASE_URL, timeout=15) as c:
             r = await c.post("/rest/v1/website_extractions", json=payload, headers=_headers())
@@ -50,10 +54,8 @@ class WebsiteExtractionData:
 
     async def update_extraction(self, extraction_id: str, patch: dict) -> None:
         payload = dict(patch)
-        if "extraction_data" in payload and payload["extraction_data"] is not None:
-            payload["extraction_data"] = json.dumps(payload["extraction_data"])
         if "errors" in payload:
-            payload["errors"] = json.dumps(payload["errors"] or [])
+            payload["errors"] = payload["errors"] or []
         async with httpx.AsyncClient(base_url=SUPABASE_URL, timeout=15) as c:
             r = await c.patch(
                 "/rest/v1/website_extractions",

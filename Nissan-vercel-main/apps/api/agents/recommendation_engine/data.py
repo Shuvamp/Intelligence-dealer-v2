@@ -8,7 +8,6 @@ convention. Owns full CRUD on recommendation_reports.
 """
 from __future__ import annotations
 
-import json
 import os
 
 import httpx
@@ -67,10 +66,12 @@ class RecommendationEngineData:
         return rows[0] if rows else None
 
     async def insert_report(self, row: dict) -> dict | None:
+        # report_data/errors are jsonb on Supabase — pass raw dict/list, not
+        # json.dumps (see website_extraction/data.py's insert_extraction for why).
         payload = {
             **row,
-            "report_data": json.dumps(row.get("report_data")) if row.get("report_data") is not None else None,
-            "errors": json.dumps(row.get("errors") or []),
+            "report_data": row.get("report_data"),
+            "errors": row.get("errors") or [],
         }
         async with httpx.AsyncClient(base_url=SUPABASE_URL, timeout=15) as c:
             r = await c.post("/rest/v1/recommendation_reports", json=payload, headers=_headers())
@@ -80,10 +81,8 @@ class RecommendationEngineData:
 
     async def update_report(self, report_id: str, patch: dict) -> None:
         payload = dict(patch)
-        if "report_data" in payload and payload["report_data"] is not None:
-            payload["report_data"] = json.dumps(payload["report_data"])
         if "errors" in payload:
-            payload["errors"] = json.dumps(payload["errors"] or [])
+            payload["errors"] = payload["errors"] or []
         async with httpx.AsyncClient(base_url=SUPABASE_URL, timeout=15) as c:
             r = await c.patch(
                 "/rest/v1/recommendation_reports",

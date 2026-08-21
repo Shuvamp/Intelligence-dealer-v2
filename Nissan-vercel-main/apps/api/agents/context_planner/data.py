@@ -5,7 +5,6 @@ pattern — each agent owns its own thin REST client rather than sharing one.
 """
 from __future__ import annotations
 
-import json
 import os
 
 import httpx
@@ -27,7 +26,9 @@ class ContextPlannerData:
     """Thin async REST client scoped to the context_plans table."""
 
     async def insert_context(self, row: dict) -> dict | None:
-        payload = {**row, "errors": json.dumps(row.get("errors") or [])}
+        # errors is jsonb on Supabase — pass the raw list, not json.dumps (see
+        # website_extraction/data.py's insert_extraction for why).
+        payload = {**row, "errors": row.get("errors") or []}
         async with httpx.AsyncClient(base_url=SUPABASE_URL, timeout=15) as c:
             r = await c.post("/rest/v1/context_plans", json=payload, headers=_headers())
             r.raise_for_status()

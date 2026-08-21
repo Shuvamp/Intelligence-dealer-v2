@@ -7,7 +7,6 @@ decoupling convention. Owns full CRUD on company_summaries.
 """
 from __future__ import annotations
 
-import json
 import os
 
 import httpx
@@ -38,11 +37,13 @@ class CompanySummaryData:
         return rows[0] if rows else None
 
     async def insert_summary(self, row: dict) -> dict | None:
+        # products/services/errors are jsonb on Supabase — pass raw list, not
+        # json.dumps (see website_extraction/data.py's insert_extraction for why).
         payload = {
             **row,
-            "products": json.dumps(row.get("products") or []),
-            "services": json.dumps(row.get("services") or []),
-            "errors": json.dumps(row.get("errors") or []),
+            "products": row.get("products") or [],
+            "services": row.get("services") or [],
+            "errors": row.get("errors") or [],
         }
         async with httpx.AsyncClient(base_url=SUPABASE_URL, timeout=15) as c:
             r = await c.post("/rest/v1/company_summaries", json=payload, headers=_headers())
@@ -53,11 +54,11 @@ class CompanySummaryData:
     async def update_summary(self, summary_id: str, patch: dict) -> None:
         payload = dict(patch)
         if "products" in payload:
-            payload["products"] = json.dumps(payload["products"] or [])
+            payload["products"] = payload["products"] or []
         if "services" in payload:
-            payload["services"] = json.dumps(payload["services"] or [])
+            payload["services"] = payload["services"] or []
         if "errors" in payload:
-            payload["errors"] = json.dumps(payload["errors"] or [])
+            payload["errors"] = payload["errors"] or []
         async with httpx.AsyncClient(base_url=SUPABASE_URL, timeout=15) as c:
             r = await c.patch(
                 "/rest/v1/company_summaries",
