@@ -126,6 +126,11 @@ def _grok(
                 "temperature": temperature,
                 "max_tokens": max_tokens,
                 "messages": messages,
+                # gpt-oss models spend most of their token budget "thinking" by
+                # default (~90% reasoning tokens in testing) — at "low" effort
+                # the answer reliably fits in the same max_tokens budget these
+                # call sites were already tuned for.
+                "reasoning_effort": "low",
             },
             headers={
                 "Authorization": f"Bearer {GROK_API_KEY}",

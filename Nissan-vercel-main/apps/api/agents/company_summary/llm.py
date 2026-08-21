@@ -132,6 +132,7 @@ def generate_summary(extraction: dict[str, Any]) -> dict[str, Any] | None:
                     {"role": "user", "content": _build_user_prompt(extraction)},
                 ],
                 "response_format": {"type": "json_object"},
+                "reasoning_effort": "low",
             },
             headers={"Authorization": f"Bearer {GROK_API_KEY}", "Content-Type": "application/json"},
             timeout=30.0,

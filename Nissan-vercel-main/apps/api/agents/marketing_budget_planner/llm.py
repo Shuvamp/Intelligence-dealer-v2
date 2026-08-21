@@ -151,6 +151,7 @@ def generate_prose(payload: dict, base_plan: dict) -> dict | None:
                     {"role": "user", "content": user_content},
                 ],
                 "response_format": {"type": "json_object"},
+                "reasoning_effort": "low",
             },
             headers={"Authorization": f"Bearer {GROK_API_KEY}", "Content-Type": "application/json"},
             timeout=60.0,

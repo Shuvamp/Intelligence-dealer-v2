@@ -19,7 +19,9 @@ from agents.scoring.utils import parse_json_safely
 
 logger = logging.getLogger(__name__)
 
-GROQ_MODEL = os.getenv("CALL_GROQ_MODEL", "llama-3.1-8b-instant")
+# llama-3.1-8b-instant was retired from Groq's lineup (calls now 404) —
+# openai/gpt-oss-20b is the current replacement.
+GROQ_MODEL = os.getenv("CALL_GROQ_MODEL", "openai/gpt-oss-20b")
 # Cap transcript length sent to the LLM so a long call stays under Groq's free-tier
 # tokens-per-minute cap (avoids 413/429). ~6k chars ≈ a multi-minute call.
 _MAX_TRANSCRIPT_CHARS = 6000
@@ -84,6 +86,9 @@ def _groq_call(prompt: str) -> str | None:
             model=GROQ_MODEL,
             messages=[{"role": "user", "content": prompt}],
             max_tokens=700,
+            # gpt-oss models default to heavy hidden reasoning — "low" keeps
+            # the JSON verdict from getting cut off by max_tokens.
+            reasoning_effort="low",
         )
         return resp.choices[0].message.content
     except Exception:  # noqa: BLE001

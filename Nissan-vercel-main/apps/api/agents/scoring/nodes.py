@@ -35,10 +35,10 @@ from .utils import (
 
 logger = logging.getLogger(__name__)
 
-# Use the stronger Groq default already configured in apps/api/app/config.py.
-# GROQ_MODEL still overrides this, so teams on smaller tiers can pin a cheaper
-# model explicitly if needed.
-MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+# llama-3.3-70b-versatile was retired from Groq's lineup (calls now 404) —
+# openai/gpt-oss-20b is the current replacement, matching app/config.py's
+# GROK_MODEL default. GROQ_MODEL still overrides this per-deploy if needed.
+MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
 
 
 # NVIDIA NIM is an OpenAI-compatible inference API (integrate.api.nvidia.com).
@@ -162,6 +162,10 @@ def _call_groq(api_key: str, prompt: str, max_tokens: int) -> str:
         model=MODEL,
         messages=[{"role": "user", "content": prompt}],
         max_tokens=max_tokens,
+        # gpt-oss models default to spending most of the token budget on
+        # hidden reasoning — "low" keeps the holistic rubric response from
+        # getting cut off before the actual JSON verdict is emitted.
+        reasoning_effort="low",
     )
     return response.choices[0].message.content
 

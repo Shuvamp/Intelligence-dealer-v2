@@ -34,7 +34,10 @@ NVIDIA_API_KEY: str = os.getenv("NVIDIA_API_KEY", "")
 ANTHROPIC_API_KEY: str = os.getenv("ANTHROPIC_API_KEY", "")
 ANTHROPIC_MODEL: str = os.getenv("ANTHROPIC_MODEL", "claude-opus-4-8")
 GROK_API_KEY: str = os.getenv("GROQ_API_KEYS", os.getenv("GROQ_API_KEY", ""))
-GROK_MODEL: str = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+# llama-3.3-70b-versatile was retired from Groq's lineup (calls now 404) —
+# openai/gpt-oss-20b is the current fast/cheap general-purpose replacement.
+# See app/llm.py's _grok() for the reasoning_effort="low" pairing this needs.
+GROK_MODEL: str = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
 
 # ── Facebook / Meta OAuth ─────────────────────────────────────────────────
 # Env vars use FACEBOOK_* prefix; META_* kept as fallbacks for compatibility.

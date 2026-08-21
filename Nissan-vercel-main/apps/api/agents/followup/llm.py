@@ -26,7 +26,9 @@ try:
 except Exception:  # pragma: no cover - anthropic optional at import time
     Anthropic = None  # type: ignore
 
-MODEL = os.environ.get("GROQ_MODEL", "llama-3.1-8b-instant")
+# llama-3.1-8b-instant was retired from Groq's lineup (calls now 404) —
+# openai/gpt-oss-20b is the current replacement.
+MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
 ANTHROPIC_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-4-6")
 
 
@@ -114,6 +116,9 @@ class _LLMClient:
                     ],
                     temperature=temperature,
                     response_format={"type": "json_object"},
+                    # gpt-oss models default to heavy hidden reasoning — "low"
+                    # keeps the JSON body from getting cut off.
+                    reasoning_effort="low",
                 )
 
             try:

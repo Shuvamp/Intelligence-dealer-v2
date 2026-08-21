@@ -147,6 +147,7 @@ def generate_strategies(payload: dict) -> list[dict] | None:
                     {"role": "user", "content": json.dumps(payload)},
                 ],
                 "response_format": {"type": "json_object"},
+                "reasoning_effort": "low",
             },
             headers={"Authorization": f"Bearer {GROK_API_KEY}", "Content-Type": "application/json"},
             timeout=60.0,
