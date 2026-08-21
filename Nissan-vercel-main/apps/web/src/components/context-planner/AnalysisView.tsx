@@ -36,6 +36,11 @@ import type {BusinessInfoData, CheckItem, RecommendationView, StepperStage} from
 
 const POLL_INTERVAL_MS = 2000
 const POLL_TIMEOUT_MS = 45000
+// A poll returning null is ambiguous — the record could genuinely be gone,
+// or the fetch could have hit a transient blip (network hiccup, momentary
+// auth refresh, a backend restart mid-deploy). Tolerate a few consecutive
+// misses before giving up, so one bad poll doesn't kill the whole analysis.
+const MAX_CONSECUTIVE_MISSES = 4
 
 const STAGES: Array<StepperStage> = [
   { id: 'crawl', label: 'Crawling website' },
@@ -91,10 +96,17 @@ async function pollUntilReady<T extends { status: string; errors: Array<string> 
   label: string,
 ): Promise<T> {
   const deadline = Date.now() + POLL_TIMEOUT_MS
+  let misses = 0
   for (;;) {
     if (Date.now() > deadline) throw new Error(`${label} timed out.`)
     const polled = await fetchOne()
-    if (!polled) throw new Error(`${label} disappeared while polling.`)
+    if (!polled) {
+      misses += 1
+      if (misses > MAX_CONSECUTIVE_MISSES) throw new Error(`${label} disappeared while polling.`)
+      await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS))
+      continue
+    }
+    misses = 0
     if (polled.status === 'ready') return polled
     if (polled.status === 'failed') throw new Error(polled.errors[0] ?? `${label} failed.`)
     await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS))
